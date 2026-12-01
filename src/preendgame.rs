@@ -53,9 +53,18 @@ pub fn sub_multisets(pool: &Rack, k: usize) -> Vec<(Rack, f64)> {
     out
 }
 
-/// Expected final spread of `e.action` for one (opponent rack, bag) split.
+/// (expected final spread, win probability) of `e.action` for one (opponent rack, bag) split.
 #[allow(clippy::too_many_arguments)]
-fn eval_split(g: &Gaddag, leaves: &LeaveModel, board: &Board, e: &Evaluation, opp: &Rack, bag: &Rack, deadline: Instant) -> f64 {
+fn eval_split(
+    g: &Gaddag,
+    leaves: &LeaveModel,
+    board: &Board,
+    e: &Evaluation,
+    opp: &Rack,
+    bag: &Rack,
+    spread: f64,
+    deadline: Instant,
+) -> (f64, f64) {
     let b = bag.len();
     let (board1, score, passes, my_draw) = match &e.action {
         Action::Play(m) => (board.with_move(m), m.score, 0, (RACK_SIZE - e.leave.len()).min(b)),
@@ -69,7 +78,7 @@ fn eval_split(g: &Gaddag, leaves: &LeaveModel, board: &Board, e: &Evaluation, op
         sub_multisets(bag, my_draw)
     };
     let wsum: f64 = draws.iter().map(|d| d.1).sum();
-    let mut total = 0.0;
+    let (mut total, mut wins) = (0.0, 0.0);
     for (i, (drawn, w)) in draws.iter().enumerate() {
         let now = Instant::now();
         let slice = deadline.saturating_duration_since(now) / (draws.len() - i) as u32;
@@ -100,8 +109,15 @@ fn eval_split(g: &Gaddag, leaves: &LeaveModel, board: &Board, e: &Evaluation, op
             }
         };
         total += w * v;
+        wins += w * if spread + v > 0.0 {
+            1.0
+        } else if spread + v < 0.0 {
+            0.0
+        } else {
+            0.5
+        };
     }
-    total / wsum
+    (total / wsum, wins / wsum)
 }
 
 /// Value each candidate by its expected final spread. Returns the number of
@@ -112,6 +128,7 @@ pub fn evaluate(
     board: &Board,
     pool: &Rack,
     cands: &mut [Evaluation],
+    spread: f64,
     cfg: &Config,
 ) -> usize {
     let opp_size = RACK_SIZE.min(pool.len());
@@ -141,17 +158,21 @@ pub fn evaluate(
     let values = par_map(cands, threads, |e| {
         let start = Instant::now();
         let deadline = start + per_cand;
-        let mut acc = 0.0;
+        let (mut acc, mut wins) = (0.0, 0.0);
         for (j, (opp, w)) in splits.iter().enumerate() {
             let now = Instant::now();
             let slice = deadline.saturating_duration_since(now) / (splits.len() - j) as u32;
-            acc += w * eval_split(g, leaves, board, e, opp, &pool.minus(opp), now + slice);
+            let (v, p) = eval_split(g, leaves, board, e, opp, &pool.minus(opp), spread, now + slice);
+            acc += w * v;
+            wins += w * p;
         }
-        acc / wsum
+        (acc / wsum, wins / wsum)
     });
-    for (e, v) in cands.iter_mut().zip(values) {
+    for (e, (v, p)) in cands.iter_mut().zip(values) {
         e.my_points = v;
         e.equity = v;
+        e.win = p;
+        e.samples = splits.len();
     }
     splits.len()
 }

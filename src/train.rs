@@ -21,7 +21,7 @@ pub fn train(g: &Gaddag, mut model: LeaveModel, games: usize, rounds: usize, lam
     for round in 0..rounds {
         let t = std::time::Instant::now();
         let seeds: Vec<u64> = (0..games as u64).map(|i| cfg.seed ^ (round as u64) << 40 ^ i).collect();
-        let histories = par_map(&seeds, cfg.threads, |&s| play_game(g, [&model, &model], [&bot, &bot], s, false).history);
+        let histories = par_map(&seeds, cfg.threads, |&s| play_game(g, [&model, &model], &crate::winprob::WinModel::default(), [&bot, &bot], s, false).history);
 
         let mut xtx = vec![[0.0f64; N]; N];
         let mut xty = [0.0f64; N];
@@ -99,4 +99,52 @@ fn solve(mut a: Vec<[f64; N]>, mut b: [f64; N]) -> [f64; N] {
         x[row] = (b[row] - s) / a[row][row];
     }
     x
+}
+
+/// Fit the win-probability model on positions from static-vs-static self-play:
+/// after every turn, (mover's spread, tiles in the bag, did the mover win?).
+pub fn train_winprob(g: &Gaddag, leaves: &LeaveModel, games: usize, cfg: &Config) -> crate::winprob::WinModel {
+    use crate::winprob::WinModel;
+    let t = std::time::Instant::now();
+    let bot = Player::Bot(Config { plies: 0, threads: 1, endgame_ms: 0, peg_ms: 0, ..cfg.clone() });
+    let start = WinModel::default();
+    let seeds: Vec<u64> = (0..games as u64).map(|i| cfg.seed ^ 0xA11CE ^ i).collect();
+    let results = par_map(&seeds, cfg.threads, |&s| play_game(g, [leaves, leaves], &start, [&bot, &bot], s, false));
+    let mut data = Vec::new();
+    for r in &results {
+        let outcome = |p: usize| match r.scores[p].cmp(&r.scores[1 - p]) {
+            std::cmp::Ordering::Greater => 1.0,
+            std::cmp::Ordering::Less => 0.0,
+            std::cmp::Ordering::Equal => 0.5,
+        };
+        let mut pts = [0i32; 2];
+        for turn in &r.history {
+            pts[turn.player] += turn.score;
+            let p = turn.player;
+            data.push(((pts[p] - pts[1 - p]) as f64, turn.bag_after, outcome(p)));
+        }
+    }
+    let fit = WinModel::fit(&data, &start);
+    eprintln!(
+        "{games} games, {} positions, {:.1?}: log-loss {:.4} (start) -> {:.4} (fit); always-50% would be {:.4}",
+        data.len(),
+        t.elapsed(),
+        start.log_loss(&data),
+        fit.log_loss(&data),
+        std::f64::consts::LN_2
+    );
+    // calibration by predicted probability
+    let mut bins = [(0.0f64, 0.0f64, 0usize); 10];
+    for &(s, b, y) in &data {
+        let p = fit.after_move(s, b);
+        let k = ((p * 10.0) as usize).min(9);
+        bins[k].0 += p;
+        bins[k].1 += y;
+        bins[k].2 += 1;
+    }
+    eprintln!("  calibration (predicted -> actual win rate, positions):");
+    for (p, y, n) in bins.iter().filter(|b| b.2 > 0) {
+        eprintln!("    {:>5.1}% -> {:>5.1}%  ({n})", 100.0 * p / *n as f64, 100.0 * y / *n as f64);
+    }
+    fit
 }

@@ -28,7 +28,8 @@
 //!
 //!    `Mode::Lexicographic` instead applies the priorities strictly, with tolerances.
 
-use crate::board::{best_by, best_value, generate_moves, Analysis, Board, Move};
+use crate::board::{best_by, best_value, moves_from, Analysis, Board, Move};
+use crate::winprob::WinModel;
 use crate::endgame;
 use crate::preendgame;
 use std::time::{Duration, Instant};
@@ -103,6 +104,9 @@ pub enum Mode {
     /// Keep actions within `score_tol` of the best points, then within `opp_tol`
     /// of the lowest expected reply, then pick the smallest tail risk.
     Lexicographic { score_tol: f64, opp_tol: f64 },
+    /// Maximise the probability of winning given the current spread (`winprob.rs`);
+    /// ties (blowouts) are broken by weighted equity.
+    WinProb,
 }
 
 #[derive(Clone, Debug)]
@@ -136,6 +140,12 @@ pub struct Config {
     pub peg_candidates: usize,
     /// Above this many distinct (rack, bag) splits, sample them instead.
     pub peg_max_splits: usize,
+    /// Drop candidates that are statistically worse than the leader as samples come in.
+    pub race: bool,
+    /// How many standard errors behind the leader a candidate must be to be dropped.
+    pub race_z: f64,
+    /// Stop simulating after this long (0 = only `samples` limits it).
+    pub sim_ms: u64,
     pub mode: Mode,
     pub threads: usize,
     pub seed: u64,
@@ -145,7 +155,7 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             candidates: 15,
-            samples: 64,
+            samples: 128,
             plies: 2,
             w_next: 1.0,
             w_opp: 0.5,
@@ -160,6 +170,9 @@ impl Default for Config {
             peg_ms: 3000,
             peg_candidates: 10,
             peg_max_splits: 300,
+            race: true,
+            race_z: 3.0,
+            sim_ms: 0,
             mode: Mode::Weighted,
             threads: std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1),
             seed: 0x5C2A_BB1E,
@@ -188,6 +201,12 @@ pub struct Evaluation {
     pub equity: f64,
     /// Endgame search only proved the value is at most `equity`.
     pub upper_bound: bool,
+    /// Estimated probability of winning the game.
+    pub win: f64,
+    /// Opponent racks this candidate was simulated against.
+    pub samples: usize,
+    /// Dropped early by racing: statistically worse than the leader.
+    pub pruned: bool,
 }
 
 pub struct Decision {
@@ -403,9 +422,22 @@ pub fn kept_subsets(rack: &Rack) -> Vec<Rack> {
     out
 }
 
+/// What the player knows besides the board and its rack.
+pub struct Knowledge<'a> {
+    pub leaves: &'a LeaveModel,
+    pub win: &'a WinModel,
+    /// The opponent's last play, for rack inference.
+    pub opp_last: Option<&'a OppLast>,
+    /// My score minus the opponent's, before this move.
+    pub spread: i32,
+}
+
 struct Ctx<'a> {
     g: &'a Gaddag,
     leaves: &'a LeaveModel,
+    win: &'a WinModel,
+    spread: f64,
+    an0: &'a Analysis,
     board: &'a Board,
     cfg: &'a Config,
     bag: usize,
@@ -414,18 +446,24 @@ struct Ctx<'a> {
     bag_orders: Vec<Vec<usize>>,
 }
 
+/// Win indicator for a known final spread.
+fn decided(final_spread: f64) -> f64 {
+    if final_spread > 0.0 {
+        1.0
+    } else if final_spread < 0.0 {
+        0.0
+    } else {
+        0.5
+    }
+}
+
 /// Evaluate my options against the opponent model and rank them.
-pub fn decide(
-    g: &Gaddag,
-    leaves: &LeaveModel,
-    board: &Board,
-    my_rack: &Rack,
-    opp_last: Option<&OppLast>,
-    cfg: &Config,
-) -> Decision {
+pub fn decide(g: &Gaddag, k: &Knowledge, board: &Board, my_rack: &Rack, cfg: &Config) -> Decision {
+    let (leaves, opp_last, spread) = (k.leaves, k.opp_last, k.spread as f64);
     let pool = unseen_pool(board, my_rack);
     let bag = pool.len() - pool.len().min(RACK_SIZE);
-    let moves = generate_moves(g, board, my_rack);
+    let an0 = Analysis::new(board, g);
+    let moves = moves_from(g, &an0, my_rack);
     let total_moves = moves.len();
 
     // ---- static evaluation of every option
@@ -451,6 +489,13 @@ pub fn decide(
             my_points: static_equity,
             equity: static_equity,
             upper_bound: false,
+            win: if bag == 0 && leave.is_empty() {
+                decided(spread + static_equity)
+            } else {
+                k.win.after_move(spread + static_equity, bag - drawn)
+            },
+            samples: 0,
+            pruned: false,
         }
     };
     let mut plays: Vec<Evaluation> = moves.into_iter().map(|m| static_eval(Action::Play(m))).collect();
@@ -481,6 +526,7 @@ pub fn decide(
                 e.my_points = l.value as f64;
                 e.equity = l.value as f64;
                 e.upper_bound = l.upper_bound;
+                e.win = decided(spread + l.value as f64);
                 e
             })
             .collect();
@@ -503,8 +549,12 @@ pub fn decide(
         by_score.sort_by_key(|e| -e.action.score());
         pc.extend(by_score.into_iter().take(3).cloned());
         pc.push(static_eval(Action::Pass));
-        let splits = preendgame::evaluate(g, leaves, board, &pool, &mut pc, cfg);
-        pc.sort_by(|a, b| b.equity.total_cmp(&a.equity));
+        let splits = preendgame::evaluate(g, leaves, board, &pool, &mut pc, spread, cfg);
+        if cfg.mode == Mode::WinProb {
+            pc.sort_by(|a, b| b.win.total_cmp(&a.win).then_with(|| b.equity.total_cmp(&a.equity)));
+        } else {
+            pc.sort_by(|a, b| b.equity.total_cmp(&a.equity));
+        }
         return Decision {
             evaluations: pc,
             total_moves,
@@ -538,105 +588,235 @@ pub fn decide(
             b
         })
         .collect();
-    let ctx = Ctx { g, leaves, board, cfg, bag, opp_racks, bag_orders };
-    let mut evaluations = par_map(&cands, cfg.threads, |e| simulate(&ctx, e.clone()));
+    let ctx = Ctx { g, leaves, win: k.win, spread, an0: &an0, board, cfg, bag, opp_racks, bag_orders };
+    let (mut evaluations, rounds) = race(&ctx, cands);
     rank(&mut evaluations, cfg.mode);
+    let live = evaluations.iter().filter(|e| !e.pruned).count();
     Decision {
         evaluations,
         total_moves,
         opp_racks: ctx.opp_racks,
         exact_opponent_rack: bag == 0,
         inference_ess,
-        phase: format!("{}-ply simulation", cfg.plies),
+        phase: format!("{}-ply simulation, {rounds} samples max, {live} options left after racing", cfg.plies),
     }
 }
 
-fn simulate(ctx: &Ctx, mut e: Evaluation) -> Evaluation {
-    let (g, leaves, cfg) = (ctx.g, ctx.leaves, ctx.cfg);
-    if e.out_bonus > 0 {
-        return e; // I go out: the game ends, no reply.
+/// A candidate being simulated, with its per-sample results.
+struct Cand {
+    e: Evaluation,
+    board1: Board,
+    an1: Option<Analysis>,
+    my_draw: usize,
+    bag1: usize,
+    opp: Vec<i32>,
+    next: Vec<f64>,
+    win: Vec<f64>,
+    /// Per-sample racing objective (linear part of equity, or win).
+    obj: Vec<f64>,
+    live: bool,
+}
+
+impl Cand {
+    fn new(ctx: &Ctx, e: Evaluation) -> Cand {
+        let (board1, an1) = match &e.action {
+            Action::Play(m) => {
+                let b = ctx.board.with_move(m);
+                let a = if e.out_bonus > 0 { None } else { Some(ctx.an0.after(&b, ctx.g, m)) };
+                (b, a)
+            }
+            _ => (ctx.board.clone(), Some(ctx.an0.clone())),
+        };
+        let my_draw = match &e.action {
+            Action::Play(_) => (RACK_SIZE - e.leave.len()).min(ctx.bag),
+            Action::Exchange(r) => r.len(),
+            Action::Pass => 0,
+        };
+        let bag1 = match &e.action {
+            Action::Play(_) => ctx.bag - my_draw,
+            _ => ctx.bag,
+        };
+        Cand { e, board1, an1, my_draw, bag1, opp: vec![], next: vec![], win: vec![], obj: vec![], live: true }
     }
-    let board1 = match &e.action {
-        Action::Play(m) => ctx.board.with_move(m),
-        _ => ctx.board.clone(),
+}
+
+/// Simulate candidate `c` against opponent rack `i`:
+/// (opponent's reply score, my next turn as score + leave, my win probability).
+fn sample(ctx: &Ctx, c: &Cand, i: usize) -> (i32, f64, f64) {
+    let (g, leaves, cfg, e) = (ctx.g, ctx.leaves, ctx.cfg, &c.e);
+    let score = e.action.score() as f64;
+    let Some(an1) = &c.an1 else {
+        // I go out: the game ends with no reply.
+        return (0, 0.0, decided(ctx.spread + score + e.out_bonus as f64));
     };
-    let an1 = Analysis::new(&board1, g);
-    let my_draw = match &e.action {
-        Action::Play(_) => (RACK_SIZE - e.leave.len()).min(ctx.bag),
-        Action::Exchange(r) => r.len(),
-        Action::Pass => 0,
-    };
-    let bag1 = match &e.action {
-        Action::Play(_) => ctx.bag - my_draw,
-        _ => ctx.bag,
-    };
+    let bag1 = c.bag1;
     let my_stuck = e.leave.value(); // points I lose if the opponent goes out
+    let opp = &ctx.opp_racks[i];
 
-    let mut replies = Vec::with_capacity(ctx.opp_racks.len());
-    let mut nexts = Vec::with_capacity(ctx.opp_racks.len());
-    for (i, opp) in ctx.opp_racks.iter().enumerate() {
-        // ply 1: opponent's best play by score + leave
-        let opp_len = opp.len();
-        let reply = best_by(g, &an1, opp, |m| {
-            let bag_after = bag1.saturating_sub(opp_len - m.leave.len());
-            let out = if bag1 == 0 && m.leave.is_empty() { 2 * my_stuck } else { 0 };
-            m.score as f64 + leaves.term(m.leave, bag_after) + out as f64
-        });
-        let opp_out = bag1 == 0 && reply.as_ref().is_some_and(|(m, _)| m.tiles.len() == opp_len);
-        let opp_score = reply.as_ref().map_or(0, |(m, _)| m.score) + if opp_out { my_stuck } else { 0 };
-        replies.push(opp_score);
+    // ply 1: opponent's best play by score + leave
+    let opp_len = opp.len();
+    let reply = best_by(g, an1, opp, |m| {
+        let bag_after = bag1.saturating_sub(opp_len - m.leave.len());
+        let out = if bag1 == 0 && m.leave.is_empty() { 2 * my_stuck } else { 0 };
+        m.score as f64 + leaves.term(m.leave, bag_after) + out as f64
+    });
+    let opp_out = bag1 == 0 && reply.as_ref().is_some_and(|(m, _)| m.tiles.len() == opp_len);
+    let opp_score = reply.as_ref().map_or(0, |(m, _)| m.score) + if opp_out { my_stuck } else { 0 };
+    let opp_draw = reply.as_ref().map_or(0, |(m, _)| m.tiles.len()).min(bag1);
+    let bag2 = bag1 - opp_draw;
+    let after_reply = ctx.spread + score - opp_score as f64;
 
-        if cfg.plies >= 2 {
-            let next = if opp_out {
-                -(my_stuck as f64)
+    if opp_out {
+        return (opp_score, -(my_stuck as f64), decided(after_reply - my_stuck as f64));
+    }
+    if cfg.plies < 2 {
+        // I am to move after their reply; my leave is worth its value.
+        let spread_now = after_reply + e.leave_value;
+        return (opp_score, 0.0, ctx.win.to_move(spread_now, bag2));
+    }
+
+    // ply 2: I draw, then play my best by score + leave
+    let rack2 = e.leave.plus(&Rack::from_tiles(&ctx.bag_orders[i][..c.my_draw]));
+    let an2 = match &reply {
+        Some((m, _)) => an1.after(&c.board1.with_move(m), g, m),
+        None => an1.clone(),
+    };
+    let len2 = rack2.len();
+    let best = best_by(g, &an2, &rack2, |m| m.score as f64 + leaves.term(m.leave, bag2.saturating_sub(len2 - m.leave.len())));
+    let (next, bag3) = match &best {
+        Some((m, v)) => (*v, bag2.saturating_sub(m.tiles.len())),
+        None => (0.0, bag2),
+    };
+    // After my next move the opponent is to move.
+    let win = if bag2 == 0 && best.as_ref().is_some_and(|(m, _)| m.tiles.len() == len2) {
+        decided(after_reply + next) // I go out
+    } else {
+        ctx.win.after_move(after_reply + next, bag3)
+    };
+    (opp_score, next, win)
+}
+
+/// Per-sample objective used to compare candidates while racing.
+fn objective(ctx: &Ctx, c: &Cand, opp: i32, next: f64, win: f64) -> f64 {
+    let cfg = ctx.cfg;
+    match cfg.mode {
+        Mode::WinProb => win,
+        _ => {
+            let mine = if c.an1.is_none() {
+                c.e.out_bonus as f64
+            } else if cfg.plies >= 2 {
+                cfg.w_next * next
             } else {
-                // ply 2: I draw, then play my best by score + leave
-                let rack2 = e.leave.plus(&Rack::from_tiles(&ctx.bag_orders[i][..my_draw]));
-                let opp_draw = reply.as_ref().map_or(0, |(m, _)| m.tiles.len()).min(bag1);
-                let bag2 = bag1 - opp_draw;
-                let board2 = match &reply {
-                    Some((m, _)) => board1.with_move(m),
-                    None => board1.clone(),
-                };
-                let an2 = Analysis::new(&board2, g);
-                let len2 = rack2.len();
-                best_value(g, &an2, &rack2, |m| {
-                    m.score as f64 + leaves.term(m.leave, bag2.saturating_sub(len2 - m.leave.len()))
-                })
-                .unwrap_or(0.0)
+                c.e.leave_value
             };
-            nexts.push(next);
+            c.e.action.score() as f64 + mine - cfg.w_opp * opp as f64
         }
     }
+}
 
-    replies.sort_unstable_by(|a, b| b.cmp(a));
-    let n = replies.len() as f64;
-    e.opp_mean = replies.iter().map(|&s| s as f64).sum::<f64>() / n;
-    let tail_n = ((n * cfg.tail_frac).ceil() as usize).clamp(1, replies.len());
-    e.opp_tail = replies[..tail_n].iter().map(|&s| s as f64).sum::<f64>() / tail_n as f64;
-    e.p_big = replies.iter().filter(|&&s| s >= cfg.big_play).count() as f64 / n;
-    let mine = if cfg.plies >= 2 {
-        e.next_mean = nexts.iter().sum::<f64>() / n;
-        cfg.w_next * e.next_mean
-    } else {
-        e.leave_value
-    };
-    e.my_points = e.action.score() as f64 + mine;
-    e.equity = e.my_points - cfg.w_opp * e.opp_mean - cfg.w_tail * (e.opp_tail - e.opp_mean);
-    e
+/// Simulate all candidates in rounds of 16 samples. After each round, drop any
+/// candidate whose paired difference to the leader (same racks, same bags) is
+/// more than `race_z` standard errors below zero. Survivors keep sampling, so
+/// the budget goes to the close decisions.
+fn race(ctx: &Ctx, cands: Vec<Evaluation>) -> (Vec<Evaluation>, usize) {
+    const ROUND: usize = 16;
+    const MIN_SAMPLES: usize = 32;
+    let cfg = ctx.cfg;
+    let n = ctx.opp_racks.len();
+    let start = Instant::now();
+    let mut cs: Vec<Cand> = cands.into_iter().map(|e| Cand::new(ctx, e)).collect();
+    let mut done = 0;
+    while done < n {
+        let end = (done + ROUND).min(n);
+        let live: Vec<usize> = (0..cs.len()).filter(|&i| cs[i].live).collect();
+        let results = par_map(&live, cfg.threads, |&ci| (done..end).map(|i| sample(ctx, &cs[ci], i)).collect::<Vec<_>>());
+        for (&ci, res) in live.iter().zip(results) {
+            for (opp, next, win) in res {
+                let o = objective(ctx, &cs[ci], opp, next, win);
+                let c = &mut cs[ci];
+                c.opp.push(opp);
+                c.next.push(next);
+                c.win.push(win);
+                c.obj.push(o);
+            }
+        }
+        done = end;
+        if cfg.race && done >= MIN_SAMPLES && live.len() > 1 {
+            let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+            let leader = *live.iter().max_by(|&&a, &&b| mean(&cs[a].obj).total_cmp(&mean(&cs[b].obj))).unwrap();
+            let lead_obj = cs[leader].obj.clone();
+            for &ci in &live {
+                if ci == leader {
+                    continue;
+                }
+                let d: Vec<f64> = cs[ci].obj.iter().zip(&lead_obj).map(|(a, b)| a - b).collect();
+                let m = mean(&d);
+                let var = d.iter().map(|x| (x - m).powi(2)).sum::<f64>() / (d.len() - 1) as f64;
+                let se = (var / d.len() as f64).sqrt();
+                if m + cfg.race_z * se < 0.0 {
+                    cs[ci].live = false;
+                    cs[ci].e.pruned = true;
+                }
+            }
+            if cs.iter().filter(|c| c.live).count() == 1 {
+                break;
+            }
+        }
+        if cfg.sim_ms > 0 && start.elapsed() > Duration::from_millis(cfg.sim_ms) {
+            break;
+        }
+    }
+    let evals = cs
+        .into_iter()
+        .map(|c| {
+            let mut e = c.e;
+            let k = c.opp.len().max(1);
+            let nf = k as f64;
+            let mut replies = c.opp.clone();
+            replies.sort_unstable_by(|a, b| b.cmp(a));
+            e.samples = c.opp.len();
+            e.opp_mean = replies.iter().map(|&s| s as f64).sum::<f64>() / nf;
+            let tail_n = ((nf * cfg.tail_frac).ceil() as usize).clamp(1, k);
+            e.opp_tail = replies.iter().take(tail_n).map(|&s| s as f64).sum::<f64>() / tail_n as f64;
+            e.p_big = replies.iter().filter(|&&s| s >= cfg.big_play).count() as f64 / nf;
+            e.win = c.win.iter().sum::<f64>() / nf;
+            if c.an1.is_none() {
+                return e; // going out: static values stand
+            }
+            let mine = if cfg.plies >= 2 {
+                e.next_mean = c.next.iter().sum::<f64>() / nf;
+                cfg.w_next * e.next_mean
+            } else {
+                e.leave_value
+            };
+            e.my_points = e.action.score() as f64 + mine;
+            e.equity = e.my_points - cfg.w_opp * e.opp_mean - cfg.w_tail * (e.opp_tail - e.opp_mean);
+            e
+        })
+        .collect();
+    (evals, done)
 }
 
 fn rank(evals: &mut [Evaluation], mode: Mode) {
+    // Candidates dropped by racing go after the survivors.
     match mode {
-        Mode::Weighted => evals.sort_by(|a, b| b.equity.total_cmp(&a.equity)),
+        Mode::Weighted => evals.sort_by(|a, b| a.pruned.cmp(&b.pruned).then_with(|| b.equity.total_cmp(&a.equity))),
+        Mode::WinProb => evals.sort_by(|a, b| {
+            a.pruned
+                .cmp(&b.pruned)
+                .then_with(|| b.win.total_cmp(&a.win))
+                .then_with(|| b.equity.total_cmp(&a.equity))
+        }),
         Mode::Lexicographic { score_tol, opp_tol } => {
-            let best = evals.iter().map(|e| e.my_points).fold(f64::NEG_INFINITY, f64::max);
-            let tier1 = |e: &Evaluation| e.my_points >= best - score_tol;
+            let live = |e: &Evaluation| !e.pruned;
+            let best = evals.iter().filter(|e| live(e)).map(|e| e.my_points).fold(f64::NEG_INFINITY, f64::max);
+            let tier1 = |e: &Evaluation| live(e) && e.my_points >= best - score_tol;
             let min_opp = evals.iter().filter(|e| tier1(e)).map(|e| e.opp_mean).fold(f64::INFINITY, f64::min);
-            let tier = |e: &Evaluation| match (tier1(e), e.opp_mean <= min_opp + opp_tol) {
-                (true, true) => 0,
-                (true, false) => 1,
-                _ => 2,
+            let tier = |e: &Evaluation| match (tier1(e), e.opp_mean <= min_opp + opp_tol, live(e)) {
+                (true, true, _) => 0,
+                (true, false, _) => 1,
+                (false, _, true) => 2,
+                _ => 3,
             };
             evals.sort_by(|a, b| {
                 tier(a)

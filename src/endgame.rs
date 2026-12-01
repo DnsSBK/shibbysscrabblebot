@@ -17,7 +17,7 @@
 //! lose it, you gain it); two passes in a row with the bag empty end the game and
 //! each side loses its own rack.
 
-use crate::board::{best_by, generate_moves, Analysis, Board, Move, SIZE};
+use crate::board::{best_by, moves_from, Analysis, Board, Move, SIZE};
 use crate::rng::Rng;
 use crate::tiles::*;
 use std::collections::HashMap;
@@ -151,16 +151,17 @@ impl Search<'_> {
     }
 
     /// Both sides play their best-scoring move until the game ends.
-    fn playout(&mut self, board: &Board, racks: [Rack; 2], side: usize, passes: u8) -> i32 {
+    fn playout(&mut self, board: &Board, an: &Analysis, racks: [Rack; 2], side: usize, passes: u8) -> i32 {
         let mut b = board.clone();
+        let mut an = an.clone();
         let (mut r, mut s, mut passes) = (racks, side, passes);
         let mut pts = [0i32; 2];
         for _ in 0..16 {
             self.tick();
-            let an = Analysis::new(&b, self.g);
             match best_by(self.g, &an, &r[s], |m| m.score as f64) {
                 Some((m, _)) => {
                     b.place(&m);
+                    an = an.after(&b, self.g, &m);
                     pts[s] += m.score;
                     r[s] = r[s].minus(&m.used());
                     passes = 0;
@@ -190,6 +191,7 @@ impl Search<'_> {
     fn negamax(
         &mut self,
         board: &mut Board,
+        an: &Analysis,
         bkey: u64,
         racks: [Rack; 2],
         side: usize,
@@ -220,11 +222,11 @@ impl Search<'_> {
             }
         }
         if depth == 0 {
-            return (self.playout(board, racks, side, passes), false);
+            return (self.playout(board, an, racks, side, passes), false);
         }
 
         let (mover, other) = (racks[side], racks[1 - side]);
-        let mut moves: Vec<Option<Move>> = generate_moves(self.g, board, &mover).into_iter().map(Some).collect();
+        let mut moves: Vec<Option<Move>> = moves_from(self.g, an, &mover).into_iter().map(Some).collect();
         moves.push(None);
         order(&mut moves, &mover, tt_best);
 
@@ -238,16 +240,17 @@ impl Search<'_> {
                         (m.score + 2 * other.value(), true)
                     } else {
                         board.place(m);
+                        let child = an.after(board, self.g, m);
                         let mut next = racks;
                         next[side] = left;
-                        let (cv, ce) = self.negamax(board, bkey ^ move_key(Some(m)), next, 1 - side, 0, depth - 1, -beta, -alpha);
+                        let (cv, ce) = self.negamax(board, &child, bkey ^ move_key(Some(m)), next, 1 - side, 0, depth - 1, -beta, -alpha);
                         board.unplace(m);
                         (m.score - cv, ce)
                     }
                 }
                 None if passes > 0 => (both_pass_value(&mover, &other), true),
                 None => {
-                    let (cv, ce) = self.negamax(board, bkey, racks, 1 - side, 1, depth - 1, -beta, -alpha);
+                    let (cv, ce) = self.negamax(board, an, bkey, racks, 1 - side, 1, depth - 1, -beta, -alpha);
                     (-cv, ce)
                 }
             };
@@ -310,10 +313,11 @@ pub fn solve(
 ) -> Solution {
     let mut s = Search { g, deadline, tt: HashMap::new(), nodes: 0, aborted: false, can_abort: false };
     let mut b = board.clone();
+    let an0 = Analysis::new(&b, g);
     let bkey = board_key(&b);
     let mut sol = Solution { lines: Vec::new(), value: 0, depth: 0, solved: false, nodes: 0 };
     if min_depth == 0 {
-        sol.value = s.playout(&b, racks, side, passes);
+        sol.value = s.playout(&b, &an0, racks, side, passes);
         if Instant::now() > deadline {
             sol.nodes = s.nodes;
             return sol;
@@ -321,7 +325,7 @@ pub fn solve(
     }
 
     let (mover, other) = (racks[side], racks[1 - side]);
-    let mut moves: Vec<Option<Move>> = generate_moves(g, &b, &mover).into_iter().map(Some).collect();
+    let mut moves: Vec<Option<Move>> = moves_from(g, &an0, &mover).into_iter().map(Some).collect();
     moves.push(None);
     order(&mut moves, &mover, 0);
 
@@ -338,16 +342,17 @@ pub fn solve(
                         (m.score + 2 * other.value(), true)
                     } else {
                         b.place(m);
+                        let child = an0.after(&b, g, m);
                         let mut next = racks;
                         next[side] = left;
-                        let (cv, ce) = s.negamax(&mut b, bkey ^ move_key(Some(m)), next, 1 - side, 0, depth - 1, i32::MIN + 1, -alpha);
+                        let (cv, ce) = s.negamax(&mut b, &child, bkey ^ move_key(Some(m)), next, 1 - side, 0, depth - 1, i32::MIN + 1, -alpha);
                         b.unplace(m);
                         (m.score - cv, ce)
                     }
                 }
                 None if passes > 0 => (both_pass_value(&mover, &other), true),
                 None => {
-                    let (cv, ce) = s.negamax(&mut b, bkey, racks, 1 - side, 1, depth - 1, i32::MIN + 1, -alpha);
+                    let (cv, ce) = s.negamax(&mut b, &an0, bkey, racks, 1 - side, 1, depth - 1, i32::MIN + 1, -alpha);
                     (-cv, ce)
                 }
             };
@@ -378,6 +383,7 @@ pub fn solve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::board::generate_moves;
     use crate::gaddag::Gaddag;
 
     /// Plain minimax with no pruning, no TT and no depth limit.

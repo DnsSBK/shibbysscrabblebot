@@ -18,13 +18,15 @@ mod rng;
 mod strategy;
 mod tiles;
 mod train;
+mod winprob;
 
 use board::{Board, Move};
 use gaddag::Gaddag;
 use game::{play_game, Player};
 use leave::LeaveModel;
 use std::time::Instant;
-use strategy::{decide, empirical_odds, letter_odds, unseen_pool, Config, LetterOdds, Mode, OppLast};
+use strategy::{decide, empirical_odds, letter_odds, unseen_pool, Config, Knowledge, LetterOdds, Mode, OppLast};
+use winprob::WinModel;
 use tiles::{index_char, sq_from_char, Rack, EMPTY};
 
 const USAGE: &str = "\
@@ -36,6 +38,7 @@ commands:
   moves                   list every legal move for --rack on --board (coord word score)
   selfplay                bot --a vs bot --b, alternating who starts
   train-leaves            learn leave values from self-play, write them to --out
+  train-winprob           fit the win-probability model from self-play, write it to --out
 
 position:
   --rack STR              your rack, '?' = blank
@@ -48,7 +51,7 @@ position:
 strategy:
   --plies 0|1|2           0 = score + leave, 1 = + opponent reply, 2 = + my next turn (default 2)
   --leaves FILE           leave values from train-leaves (default: built-in heuristic)
-  --samples N             opponent racks sampled per decision (default 64)
+  --samples N             max opponent racks per decision (default 128; racing stops early)
   --candidates N          actions to simulate (default 15, plus top-3 by score and 2 exchanges)
   --w-next X              weight on my expected next turn (default 1.0)
   --w-opp X               weight on the opponent's expected reply (default 0.5)
@@ -62,14 +65,21 @@ strategy:
   --peg-ms N              pre-endgame solver time with 1-6 tiles in the bag (default 3000)
   --peg-candidates N      plays the pre-endgame solver evaluates (default 10, + top-3 by score + pass)
   --no-endgame, --no-peg  turn those solvers off
-  --mode weighted|lexi    weighted equity (default) or strict priority order
+  --mode weighted|lexi|win  weighted equity (default), strict priority order, or win probability
+  --spread N              your score minus the opponent's before this move (for win%; default 0)
+  --winprob FILE          win-probability model from train-winprob (default: built-in fit)
+  --no-race               simulate every candidate for all samples (no early dropping)
+  --race-z X              drop a candidate X standard errors behind the leader (default 3)
+  --sim-ms N              stop simulating after N ms (default: no limit)
   --score-tol X           lexi: keep actions within X points of the best (default 3)
   --opp-tol X             lexi: then within X of the lowest expected reply (default 2)
 
 self-play / training:
   --games N               games (selfplay default 10, train-leaves default 2000)
   --a SPEC, --b SPEC      TYPE[+MOD...]: TYPE = greedy | static | sim1 | sim2,
-                          MOD = noend | nopeg | noinfer | noexch (defaults sim2 vs greedy)
+                          MOD = noend | nopeg | noinfer | noexch | win | norace |
+                          s<N> (max samples, e.g. s64)
+                          (defaults sim2 vs greedy)
   --parallel N            games played at once (default: all cores; cores are shared out)
   --sprt ELO0,ELO1        stop early once a sequential probability ratio test decides
                           whether a is ELO1 (not ELO0) stronger; --games is the cap (default 2000)
@@ -154,6 +164,7 @@ fn main() {
     match args.value::<String>("--mode").as_deref() {
         None | Some("weighted") => cfg.mode = Mode::Weighted,
         Some("lexi") | Some("lexicographic") => cfg.mode = Mode::Lexicographic { score_tol, opp_tol },
+        Some("win") | Some("winprob") => cfg.mode = Mode::WinProb,
         Some(m) => die(&format!("unknown mode {m}")),
     }
     let leaves = match args.value::<String>("--leaves") {
@@ -163,6 +174,17 @@ fn main() {
         }
         None => LeaveModel::default(),
     };
+    let win = match args.value::<String>("--winprob") {
+        Some(path) => {
+            let text = std::fs::read_to_string(&path).unwrap_or_else(|e| die(&format!("{path}: {e}")));
+            WinModel::load(&text).unwrap_or_else(|e| die(&format!("{path}: {e}")))
+        }
+        None => WinModel::default(),
+    };
+    let spread: i32 = args.value("--spread").unwrap_or(0);
+    if args.flag("--no-race") { cfg.race = false; }
+    if let Some(v) = args.value("--race-z") { cfg.race_z = v; }
+    if let Some(v) = args.value("--sim-ms") { cfg.sim_ms = v; }
     let leaves_b = match args.value::<String>("--leaves-b") {
         Some(path) => {
             let text = std::fs::read_to_string(&path).unwrap_or_else(|e| die(&format!("{path}: {e}")));
@@ -214,13 +236,13 @@ fn main() {
     match command.as_str() {
         "demo" => {
             let rack = parse_rack(rack_arg.as_deref().unwrap_or("RETAINS"));
-            report(&g, &leaves, &Board::new(), &rack, None, &cfg, top);
+            report(&g, &Knowledge { leaves: &leaves, win: &win, opp_last: None, spread }, &Board::new(), &rack, &cfg, top);
         }
         "analyze" => {
             let board = load_board("analyze");
             let rack = parse_rack(&rack_arg.unwrap_or_else(|| die("analyze needs --rack")));
             let last = opp_last_arg.map(|n| parse_opp_last(&g, &board, &n).unwrap_or_else(|e| die(&e)));
-            report(&g, &leaves, &board, &rack, last.as_ref(), &cfg, top);
+            report(&g, &Knowledge { leaves: &leaves, win: &win, opp_last: last.as_ref(), spread }, &board, &rack, &cfg, top);
         }
         "moves" => {
             let board = load_board("moves");
@@ -243,7 +265,13 @@ fn main() {
                 }
             });
             let games = games.unwrap_or(if sprt.is_some() { 2000 } else { 10 });
-            selfplay(&g, [&leaves, &leaves_b], [&a, &b], start.max(1) - 1, games, cfg.seed, verbose, parallel, sprt);
+            selfplay(&g, [&leaves, &leaves_b], &win, [&a, &b], start.max(1) - 1, games, cfg.seed, verbose, parallel, sprt);
+        }
+        "train-winprob" => {
+            let model = train::train_winprob(&g, &leaves, games.unwrap_or(4000), &cfg);
+            let out = if out == "leaves.txt" { "winprob.txt".to_string() } else { out };
+            std::fs::write(&out, model.save()).unwrap_or_else(|e| die(&format!("{out}: {e}")));
+            eprintln!("fitted {model:?}; wrote {out}");
         }
         "train-leaves" => {
             let model = train::train(&g, leaves, games.unwrap_or(2000), rounds, lambda, &cfg);
@@ -272,7 +300,10 @@ fn player(spec: &str, cfg: &Config) -> Player {
             "nopeg" => c.peg_ms = 0,
             "noinfer" => c.infer = false,
             "noexch" => c.exchanges = false,
-            _ => die(&format!("unknown player modifier {m} (noend|nopeg|noinfer|noexch)")),
+            "win" => c.mode = Mode::WinProb,
+            m if m.starts_with('s') && m[1..].parse::<usize>().is_ok() => c.samples = m[1..].parse().unwrap(),
+            "norace" => c.race = false,
+            _ => die(&format!("unknown player modifier {m} (noend|nopeg|noinfer|noexch|win|norace|s<N>)")),
         }
     }
     Player::Bot(c)
@@ -358,7 +389,8 @@ fn print_odds(title: &str, mut odds: Vec<LetterOdds>) {
     }
 }
 
-fn report(g: &Gaddag, leaves: &LeaveModel, board: &Board, rack: &Rack, last: Option<&OppLast>, cfg: &Config, top: usize) {
+fn report(g: &Gaddag, k: &Knowledge, board: &Board, rack: &Rack, cfg: &Config, top: usize) {
+    let last = k.opp_last;
     println!("{board}");
     println!("Rack: {rack}");
     if let Some(l) = last {
@@ -369,35 +401,32 @@ fn report(g: &Gaddag, leaves: &LeaveModel, board: &Board, rack: &Rack, last: Opt
     print_odds("Opponent rack odds, uniform", letter_odds(&pool));
 
     let t = Instant::now();
-    let d = decide(g, leaves, board, rack, last, cfg);
+    let d = decide(g, k, board, rack, cfg);
     if let Some(ess) = d.inference_ess {
         print_odds(
             &format!("Opponent rack odds, inferred from their last play (effective sample size {ess:.0})"),
             empirical_odds(&d.opp_racks),
         );
     }
-    let sim = if d.phase.starts_with("endgame") || d.phase.starts_with("pre-endgame") {
-        d.phase.clone()
-    } else if cfg.plies == 0 {
-        "static evaluation only".to_string()
+    let sim = if d.phase.starts_with("endgame") || d.phase.starts_with("pre-endgame") || cfg.plies > 0 {
+        d.phase.clone() + if d.exact_opponent_rack && !d.phase.starts_with("endgame") { " (opponent rack known)" } else { "" }
     } else {
-        format!(
-            "simulated {} ply against {} opponent rack{}",
-            cfg.plies,
-            d.opp_racks.len(),
-            if d.exact_opponent_rack { " (exact: bag is empty)" } else { "s" }
-        )
+        "static evaluation only".to_string()
     };
-    println!("\n{} legal moves; {} options {sim} in {:.2?}", d.total_moves, d.evaluations.len(), t.elapsed());
+    println!("\n{} legal moves; {} options; {sim}; {:.2?}", d.total_moves, d.evaluations.len(), t.elapsed());
+    if k.spread != 0 || cfg.mode == Mode::WinProb {
+        println!("Spread before this move: {:+} (win% uses it)", k.spread);
+    }
     println!(
-        "\n{:>3} {:>4} {:<15} {:>5} {:>8} {:>7} {:>8} {:>8} {:>7} {:>7}",
-        "#", "pos", "play", "score", "leave", "next", "opp avg", "opp tail", "P(big)", "equity"
+        "\n{:>3} {:>4} {:<15} {:>5} {:>8} {:>7} {:>8} {:>8} {:>7} {:>6} {:>5} {:>7}",
+        "#", "pos", "play", "score", "leave", "next", "opp avg", "opp tail", "P(big)", "win%", "n", "equity"
     );
     for (i, e) in d.evaluations.iter().take(top).enumerate() {
         let bonus = if e.out_bonus > 0 { format!("  (+{} out)", e.out_bonus) } else { String::new() };
-        let next = if cfg.plies >= 2 { format!("{:.1}", e.next_mean) } else { "-".into() };
+        let next = if cfg.plies >= 2 && e.samples > 0 && !d.phase.contains("endgame") { format!("{:.1}", e.next_mean) } else { "-".into() };
+        let n = if e.pruned { format!("{}x", e.samples) } else { e.samples.to_string() };
         println!(
-            "{:>3} {:>4} {:<15} {:>5} {:>8} {:>7} {:>8.1} {:>8.1} {:>6.1}% {:>7}{bonus}",
+            "{:>3} {:>4} {:<15} {:>5} {:>8} {:>7} {:>8.1} {:>8.1} {:>6.1}% {:>5.1}% {:>5} {:>7}{bonus}",
             i + 1,
             e.action.coord(),
             e.action.label(),
@@ -407,8 +436,13 @@ fn report(g: &Gaddag, leaves: &LeaveModel, board: &Board, rack: &Rack, last: Opt
             e.opp_mean,
             e.opp_tail,
             100.0 * e.p_big,
+            100.0 * e.win,
+            n,
             format!("{}{:.1}", if e.upper_bound { "<=" } else { "" }, e.equity)
         );
+    }
+    if d.evaluations.iter().any(|e| e.pruned) {
+        println!("(n ending in x: dropped early by racing, statistically worse than the leader)");
     }
     match d.evaluations.first() {
         Some(best) => println!("\nRecommended: {} {} for {}", best.action.coord(), best.action.label(), best.action.score()),
@@ -464,6 +498,7 @@ impl Sprt {
 fn selfplay(
     g: &Gaddag,
     leaves: [&LeaveModel; 2],
+    win: &WinModel,
     bots: [&Player; 2],
     first: usize,
     games: usize,
@@ -511,7 +546,7 @@ fn selfplay(
                 if verbose {
                     println!("\n=== Game {} ({} is P{}) ===", i + 1, bots[0].name(), if a_first { 1 } else { 2 });
                 }
-                let r = play_game(g, models, players, seed.wrapping_add(1000 + (i / 2) as u64), verbose);
+                let r = play_game(g, models, win, players, seed.wrapping_add(1000 + (i / 2) as u64), verbose);
                 let (a, b) = if a_first { (r.scores[0], r.scores[1]) } else { (r.scores[1], r.scores[0]) };
                 if tx.send((i, a, b, r.history.len())).is_err() {
                     break;

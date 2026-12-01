@@ -4,7 +4,8 @@ use crate::board::{generate_moves, Board};
 use crate::gaddag::Gaddag;
 use crate::leave::LeaveModel;
 use crate::rng::Rng;
-use crate::strategy::{decide, Action, Config, OppLast};
+use crate::strategy::{decide, Action, Config, Knowledge, OppLast};
+use crate::winprob::WinModel;
 use crate::tiles::*;
 
 #[derive(Clone)]
@@ -22,21 +23,31 @@ impl Player {
             Player::Bot(c) => c,
         };
         let mut n = if c.plies == 0 { "static".to_string() } else { format!("sim{}", c.plies) };
-        for (off, tag) in [(c.endgame_ms == 0, "+noend"), (c.peg_ms == 0, "+nopeg"), (!c.infer, "+noinfer"), (!c.exchanges, "+noexch")] {
+        for (off, tag) in [
+            (c.endgame_ms == 0, "+noend"),
+            (c.peg_ms == 0, "+nopeg"),
+            (!c.infer, "+noinfer"),
+            (!c.exchanges, "+noexch"),
+            (c.mode == crate::strategy::Mode::WinProb, "+win"),
+            (!c.race && c.plies > 0, "+norace"),
+        ] {
             if off {
                 n += tag;
             }
+        }
+        if c.plies > 0 {
+            n += &format!("+s{}", c.samples);
         }
         n
     }
 
     /// Only uses what a real player can see: the board, its rack and the opponent's last play.
-    fn choose(&self, g: &Gaddag, leaves: &LeaveModel, board: &Board, rack: &Rack, last: Option<&OppLast>, turn_seed: u64) -> Option<Action> {
+    fn choose(&self, g: &Gaddag, k: &Knowledge, board: &Board, rack: &Rack, turn_seed: u64) -> Option<Action> {
         match self {
             Player::Greedy => generate_moves(g, board, rack).into_iter().next().map(Action::Play),
             Player::Bot(cfg) => {
                 let cfg = Config { seed: cfg.seed ^ turn_seed, ..cfg.clone() };
-                decide(g, leaves, board, rack, last, &cfg).evaluations.into_iter().next().map(|e| e.action)
+                decide(g, k, board, rack, &cfg).evaluations.into_iter().next().map(|e| e.action)
             }
         }
     }
@@ -66,7 +77,7 @@ fn refill(rack: &mut Rack, bag: &mut Vec<usize>) {
 }
 
 /// `leaves[i]` is the leave model player `i` uses.
-pub fn play_game(g: &Gaddag, leaves: [&LeaveModel; 2], players: [&Player; 2], seed: u64, verbose: bool) -> GameResult {
+pub fn play_game(g: &Gaddag, leaves: [&LeaveModel; 2], win: &WinModel, players: [&Player; 2], seed: u64, verbose: bool) -> GameResult {
     let mut rng = Rng::new(seed);
     let mut bag: Vec<usize> = (0..27).flat_map(|i| std::iter::repeat_n(i, TILE_COUNTS[i] as usize)).collect();
     rng.shuffle(&mut bag);
@@ -84,7 +95,8 @@ pub fn play_game(g: &Gaddag, leaves: [&LeaveModel; 2], players: [&Player; 2], se
         let p = turn % 2;
         let before = racks[p];
         let seed_t = seed.wrapping_mul(31).wrapping_add(turn as u64);
-        let mut action = players[p].choose(g, leaves[p], &board, &racks[p], last_play[1 - p].as_ref(), seed_t);
+        let k = Knowledge { leaves: leaves[p], win, opp_last: last_play[1 - p].as_ref(), spread: scores[p] - scores[1 - p] };
+        let mut action = players[p].choose(g, &k, &board, &racks[p], seed_t);
         if matches!(action, Some(Action::Exchange(_))) && bag.len() < RACK_SIZE {
             action = None; // illegal: fewer than 7 in the bag
         }
