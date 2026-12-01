@@ -88,7 +88,10 @@ Every two games use the same tile sequence with the seats swapped. "±" is 1 sta
 | static (score + trained leave) vs greedy | 600 | 391-209-0 | **+32.3 ± 3.9** |
 | trained vs heuristic leave (both static) | 600 | 298-298-4 | +0.0 ± 3.7 |
 | sim2 (simulation + inference) vs static | 120 | 70-50-0 | +13.5 ± 8.7 |
+| static + endgame & pre-endgame solvers vs static without (SPRT 0,15; 0.5 s / 1 s budgets) | 258 | 134-120-1 | +8.3 ± 5.6; **Elo +21 (95% CI +5 to +37), H1 accepted** |
 
 Leave valuation is worth about 33 points per game, and that result is solid. The trained values are as good as the heuristic but no better on ENABLE.
 
-Simulation and inference look positive on top of that: a 58% win rate and +13.5 points per game. However, the result is only about 1.5 standard errors from zero, so 120 games can't confirm it. A 2-ply game takes about 10 s on 4 cores, so a decisive test needs a few hundred more games (run one with `--start` to resume if it is interrupted). Inference hasn't been tested on its own yet; that would need a sim2 vs sim2 `--no-infer` run.
+Simulation and inference look positive on top of that: a 58% win rate and +13.5 points per game. However, the result is only about 1.5 standard errors from zero, so 120 games can't confirm it. A 2-ply game takes about 10 s on 4 cores, so a decisive test needs a few hundred more games (run one with `--start` to resume if it is interrupted). Inference hasn't been tested on its own yet: `--a sim2 --b sim2+noinfer --sprt 0,10` would test it.
+
+The endgame and pre-endgame solvers passed an SPRT (H1, about 15+ Elo stronger) after 258 games: a 53% score, about +21 Elo and +8 points per game. That was with short time budgets (0.5 s endgame, 1 s pre-endgame). The defaults are 2 s and 3 s, which should be at least as strong.
