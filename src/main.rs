@@ -78,7 +78,7 @@ self-play / training:
   --games N               games (selfplay default 10, train-leaves default 2000)
   --a SPEC, --b SPEC      TYPE[+MOD...]: TYPE = greedy | static | sim1 | sim2,
                           MOD = noend | nopeg | noinfer | noexch | win | norace |
-                          s<N> (max samples, e.g. s64)
+                          s<N> (max samples, e.g. s64) | wopp<X> | wtail<X> | wnext<X>
                           (defaults sim2 vs greedy)
   --parallel N            games played at once (default: all cores; cores are shared out)
   --sprt ELO0,ELO1        stop early once a sequential probability ratio test decides
@@ -301,9 +301,12 @@ fn player(spec: &str, cfg: &Config) -> Player {
             "noinfer" => c.infer = false,
             "noexch" => c.exchanges = false,
             "win" => c.mode = Mode::WinProb,
+            m if m.starts_with("wopp") && m[4..].parse::<f64>().is_ok() => c.w_opp = m[4..].parse().unwrap(),
+            m if m.starts_with("wtail") && m[5..].parse::<f64>().is_ok() => c.w_tail = m[5..].parse().unwrap(),
+            m if m.starts_with("wnext") && m[5..].parse::<f64>().is_ok() => c.w_next = m[5..].parse().unwrap(),
             m if m.starts_with('s') && m[1..].parse::<usize>().is_ok() => c.samples = m[1..].parse().unwrap(),
             "norace" => c.race = false,
-            _ => die(&format!("unknown player modifier {m} (noend|nopeg|noinfer|noexch|win|norace|s<N>)")),
+            _ => die(&format!("unknown player modifier {m} (noend|nopeg|noinfer|noexch|win|norace|s<N>|wopp<X>|wtail<X>|wnext<X>)")),
         }
     }
     Player::Bot(c)
@@ -514,7 +517,7 @@ fn selfplay(
     let (na, nb) = (bots[0].name(), bots[1].name());
     let next = AtomicUsize::new(first);
     let stop = AtomicBool::new(false);
-    let (tx, rx) = mpsc::channel::<(usize, i32, i32, usize)>();
+    let (tx, rx) = mpsc::channel::<(usize, i32, i32, usize, Vec<game::DecisionLog>)>();
     let t = Instant::now();
     if let Some(s) = &sprt {
         let (lo, hi) = s.bounds();
@@ -527,6 +530,7 @@ fn selfplay(
     let mut half: HashMap<usize, f64> = HashMap::new();
     let mut pairs: Vec<f64> = Vec::new();
     let mut verdict: Option<String> = None;
+    let mut a_logs: Vec<game::DecisionLog> = Vec::new();
 
     std::thread::scope(|scope| {
         for _ in 0..parallel {
@@ -548,17 +552,20 @@ fn selfplay(
                 }
                 let r = play_game(g, models, win, players, seed.wrapping_add(1000 + (i / 2) as u64), verbose);
                 let (a, b) = if a_first { (r.scores[0], r.scores[1]) } else { (r.scores[1], r.scores[0]) };
-                if tx.send((i, a, b, r.history.len())).is_err() {
+                let a_seat = if a_first { 0 } else { 1 };
+                let logs = r.decisions.into_iter().filter(|(p, _)| *p == a_seat).map(|(_, l)| l).collect();
+                if tx.send((i, a, b, r.history.len(), logs)).is_err() {
                     break;
                 }
             });
         }
         drop(tx);
 
-        for (i, a, b, turns) in rx {
+        for (i, a, b, turns, logs) in rx {
             if verdict.is_some() {
                 continue; // games already in flight when the test stopped
             }
+            a_logs.extend(logs);
             a_total += a as i64;
             b_total += b as i64;
             margins.push((a - b) as f64);
@@ -614,9 +621,60 @@ fn selfplay(
             score_to_elo(pm + 1.96 * pse)
         );
     }
+    print_disagreements(&na, &a_logs);
     match (sprt, verdict) {
         (_, Some(v)) => println!("SPRT: {v}"),
         (Some(_), None) => println!("SPRT: no decision within {games} games"),
         _ => {}
     }
+}
+
+/// Where a win-mode bot chose differently from weighted equity, by game phase
+/// and score gap: how often, the equity it gave up and the win% it thought it gained.
+fn print_disagreements(name: &str, logs: &[game::DecisionLog]) {
+    if !logs.iter().any(|l| l.disagreement.is_some()) {
+        return;
+    }
+    let bag_bucket = |b: usize| match b {
+        0 => 0,
+        1..=6 => 1,
+        7..=20 => 2,
+        21..=50 => 3,
+        _ => 4,
+    };
+    let gap_bucket = |s: i32| match s.abs() {
+        0..=24 => 0,
+        25..=74 => 1,
+        _ => 2,
+    };
+    let bag_names = ["bag 0", "bag 1-6", "bag 7-20", "bag 21-50", "bag 51+"];
+    let gap_names = ["|spread| <25", "|spread| 25-74", "|spread| 75+"];
+    // (decisions, disagreements, equity cost sum, win gain sum)
+    let mut t = [[(0usize, 0usize, 0.0f64, 0.0f64); 3]; 5];
+    for l in logs {
+        let c = &mut t[bag_bucket(l.bag)][gap_bucket(l.spread)];
+        c.0 += 1;
+        if let Some(d) = &l.disagreement {
+            c.1 += 1;
+            c.2 += d.equity_cost;
+            c.3 += d.win_gain;
+        }
+    }
+    println!("\n{name}: decisions where win% and weighted equity chose differently");
+    println!("  {:<10} {:<15} {:>9} {:>9} {:>14} {:>12}", "phase", "score gap", "decisions", "differ", "equity cost", "win% gain");
+    for (bi, row) in t.iter().enumerate() {
+        for (gi, &(n, k, cost, gain)) in row.iter().enumerate() {
+            if n == 0 {
+                continue;
+            }
+            let (c, w) = if k > 0 { (cost / k as f64, 100.0 * gain / k as f64) } else { (0.0, 0.0) };
+            println!(
+                "  {:<10} {:<15} {:>9} {:>8.1}% {:>14.2} {:>11.2}%",
+                bag_names[bi], gap_names[gi], n, 100.0 * k as f64 / n as f64, c, w
+            );
+        }
+    }
+    let k = logs.iter().filter(|l| l.disagreement.is_some()).count();
+    let cost: f64 = logs.iter().filter_map(|l| l.disagreement.as_ref()).map(|d| d.equity_cost).sum();
+    println!("  total: {k} of {} decisions differ; {:.2} equity given up per game-decision on average", logs.len(), cost / logs.len() as f64);
 }

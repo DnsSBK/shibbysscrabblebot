@@ -209,7 +209,21 @@ pub struct Evaluation {
     pub pruned: bool,
 }
 
+/// A win-mode decision that differs from what weighted equity would pick.
+#[derive(Clone, Debug)]
+pub struct Disagreement {
+    /// Equity given up: weighted favourite's equity minus the chosen action's.
+    pub equity_cost: f64,
+    /// Win probability gained (by the bot's own estimate).
+    pub win_gain: f64,
+}
+
 pub struct Decision {
+    /// Bag size and spread at decision time (for logging).
+    pub bag: usize,
+    pub spread: i32,
+    /// Set in win mode when the chosen action is not the equity favourite.
+    pub disagreement: Option<Disagreement>,
     /// Best first under the configured mode.
     pub evaluations: Vec<Evaluation>,
     pub total_moves: usize,
@@ -459,6 +473,20 @@ fn decided(final_spread: f64) -> f64 {
 
 /// Evaluate my options against the opponent model and rank them.
 pub fn decide(g: &Gaddag, k: &Knowledge, board: &Board, my_rack: &Rack, cfg: &Config) -> Decision {
+    let mut d = decide_inner(g, k, board, my_rack, cfg);
+    if cfg.mode == Mode::WinProb && !d.phase.starts_with("endgame") {
+        if let (Some(pick), Some(fav)) =
+            (d.evaluations.first(), d.evaluations.iter().max_by(|a, b| a.equity.total_cmp(&b.equity)))
+        {
+            if pick.action != fav.action {
+                d.disagreement = Some(Disagreement { equity_cost: fav.equity - pick.equity, win_gain: pick.win - fav.win });
+            }
+        }
+    }
+    d
+}
+
+fn decide_inner(g: &Gaddag, k: &Knowledge, board: &Board, my_rack: &Rack, cfg: &Config) -> Decision {
     let (leaves, opp_last, spread) = (k.leaves, k.opp_last, k.spread as f64);
     let pool = unseen_pool(board, my_rack);
     let bag = pool.len() - pool.len().min(RACK_SIZE);
@@ -532,6 +560,9 @@ pub fn decide(g: &Gaddag, k: &Knowledge, board: &Board, my_rack: &Rack, cfg: &Co
             .collect();
         let how = if sol.solved { "solved".to_string() } else { format!("searched to depth {}", sol.depth) };
         return Decision {
+            bag,
+            spread: k.spread,
+            disagreement: None,
             evaluations,
             total_moves,
             opp_racks: vec![pool],
@@ -556,6 +587,9 @@ pub fn decide(g: &Gaddag, k: &Knowledge, board: &Board, my_rack: &Rack, cfg: &Co
             pc.sort_by(|a, b| b.equity.total_cmp(&a.equity));
         }
         return Decision {
+            bag,
+            spread: k.spread,
+            disagreement: None,
             evaluations: pc,
             total_moves,
             opp_racks: Vec::new(),
@@ -568,6 +602,9 @@ pub fn decide(g: &Gaddag, k: &Knowledge, board: &Board, my_rack: &Rack, cfg: &Co
     if cfg.plies == 0 || cands.is_empty() {
         cands.sort_by(by_static);
         return Decision {
+            bag,
+            spread: k.spread,
+            disagreement: None,
             evaluations: cands,
             total_moves,
             opp_racks: Vec::new(),
@@ -593,6 +630,9 @@ pub fn decide(g: &Gaddag, k: &Knowledge, board: &Board, my_rack: &Rack, cfg: &Co
     rank(&mut evaluations, cfg.mode);
     let live = evaluations.iter().filter(|e| !e.pruned).count();
     Decision {
+        bag,
+        spread: k.spread,
+        disagreement: None,
         evaluations,
         total_moves,
         opp_racks: ctx.opp_racks,

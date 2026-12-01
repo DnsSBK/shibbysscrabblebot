@@ -4,7 +4,7 @@ use crate::board::{generate_moves, Board};
 use crate::gaddag::Gaddag;
 use crate::leave::LeaveModel;
 use crate::rng::Rng;
-use crate::strategy::{decide, Action, Config, Knowledge, OppLast};
+use crate::strategy::{decide, Action, Config, Disagreement, Knowledge, OppLast};
 use crate::winprob::WinModel;
 use crate::tiles::*;
 
@@ -38,16 +38,25 @@ impl Player {
         if c.plies > 0 {
             n += &format!("+s{}", c.samples);
         }
+        let d = Config::default();
+        for (v, dv, tag) in [(c.w_opp, d.w_opp, "wopp"), (c.w_tail, d.w_tail, "wtail"), (c.w_next, d.w_next, "wnext")] {
+            if v != dv {
+                n += &format!("+{tag}{v}");
+            }
+        }
         n
     }
 
     /// Only uses what a real player can see: the board, its rack and the opponent's last play.
-    fn choose(&self, g: &Gaddag, k: &Knowledge, board: &Board, rack: &Rack, turn_seed: u64) -> Option<Action> {
+    /// The chosen action, plus a log record for bots: (bag, spread, disagreement).
+    fn choose(&self, g: &Gaddag, k: &Knowledge, board: &Board, rack: &Rack, turn_seed: u64) -> (Option<Action>, Option<DecisionLog>) {
         match self {
-            Player::Greedy => generate_moves(g, board, rack).into_iter().next().map(Action::Play),
+            Player::Greedy => (generate_moves(g, board, rack).into_iter().next().map(Action::Play), None),
             Player::Bot(cfg) => {
                 let cfg = Config { seed: cfg.seed ^ turn_seed, ..cfg.clone() };
-                decide(g, k, board, rack, &cfg).evaluations.into_iter().next().map(|e| e.action)
+                let d = decide(g, k, board, rack, &cfg);
+                let log = DecisionLog { bag: d.bag, spread: d.spread, disagreement: d.disagreement };
+                (d.evaluations.into_iter().next().map(|e| e.action), Some(log))
             }
         }
     }
@@ -62,9 +71,18 @@ pub struct Turn {
     pub bag_after: usize,
 }
 
+#[derive(Clone, Debug)]
+pub struct DecisionLog {
+    pub bag: usize,
+    pub spread: i32,
+    pub disagreement: Option<Disagreement>,
+}
+
 pub struct GameResult {
     pub scores: [i32; 2],
     pub history: Vec<Turn>,
+    /// (seat, log) for every bot decision.
+    pub decisions: Vec<(usize, DecisionLog)>,
 }
 
 fn refill(rack: &mut Rack, bag: &mut Vec<usize>) {
@@ -88,6 +106,7 @@ pub fn play_game(g: &Gaddag, leaves: [&LeaveModel; 2], win: &WinModel, players: 
     refill(&mut racks[1], &mut bag);
     let mut last_play: [Option<OppLast>; 2] = [None, None];
     let mut history = Vec::new();
+    let mut decisions = Vec::new();
     let mut scoreless = 0;
     let mut turn = 0usize;
 
@@ -96,7 +115,10 @@ pub fn play_game(g: &Gaddag, leaves: [&LeaveModel; 2], win: &WinModel, players: 
         let before = racks[p];
         let seed_t = seed.wrapping_mul(31).wrapping_add(turn as u64);
         let k = Knowledge { leaves: leaves[p], win, opp_last: last_play[1 - p].as_ref(), spread: scores[p] - scores[1 - p] };
-        let mut action = players[p].choose(g, &k, &board, &racks[p], seed_t);
+        let (mut action, log) = players[p].choose(g, &k, &board, &racks[p], seed_t);
+        if let Some(l) = log {
+            decisions.push((p, l));
+        }
         if matches!(action, Some(Action::Exchange(_))) && bag.len() < RACK_SIZE {
             action = None; // illegal: fewer than 7 in the bag
         }
@@ -152,5 +174,5 @@ pub fn play_game(g: &Gaddag, leaves: [&LeaveModel; 2], win: &WinModel, players: 
         println!("{board}");
         println!("Final: P1 {} - P2 {}", scores[0], scores[1]);
     }
-    GameResult { scores, history }
+    GameResult { scores, history, decisions }
 }
