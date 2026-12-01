@@ -780,7 +780,9 @@ fn objective(ctx: &Ctx, c: &Cand, opp: i32, next: f64, win: f64) -> f64 {
 /// Simulate all candidates in rounds of 16 samples. After each round, drop any
 /// candidate whose paired difference to the leader (same racks, same bags) is
 /// more than `race_z` standard errors below zero. Survivors keep sampling, so
-/// the budget goes to the close decisions.
+/// the budget goes to the close decisions. In win mode a candidate must also be
+/// clearly more than `win_tol` behind: a smaller gap counts as a tie, which
+/// equity decides, so it must survive to the ranking.
 fn race(ctx: &Ctx, cands: Vec<Evaluation>) -> (Vec<Evaluation>, usize) {
     const ROUND: usize = 16;
     const MIN_SAMPLES: usize = 32;
@@ -805,6 +807,7 @@ fn race(ctx: &Ctx, cands: Vec<Evaluation>) -> (Vec<Evaluation>, usize) {
         }
         done = end;
         if cfg.race && done >= MIN_SAMPLES && live.len() > 1 {
+            let margin = if cfg.mode == Mode::WinProb { cfg.win_tol } else { 0.0 };
             let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
             let leader = *live.iter().max_by(|&&a, &&b| mean(&cs[a].obj).total_cmp(&mean(&cs[b].obj))).unwrap();
             let lead_obj = cs[leader].obj.clone();
@@ -816,7 +819,7 @@ fn race(ctx: &Ctx, cands: Vec<Evaluation>) -> (Vec<Evaluation>, usize) {
                 let m = mean(&d);
                 let var = d.iter().map(|x| (x - m).powi(2)).sum::<f64>() / (d.len() - 1) as f64;
                 let se = (var / d.len() as f64).sqrt();
-                if m + cfg.race_z * se < 0.0 {
+                if m + cfg.race_z * se < -margin {
                     cs[ci].live = false;
                     cs[ci].e.pruned = true;
                 }

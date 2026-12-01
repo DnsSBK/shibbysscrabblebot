@@ -61,6 +61,8 @@ Pass the current score difference with `--spread` (self-play does it automatical
 - **Only late:** win% is used once the bag holds `--win-bag` (20) tiles or fewer. Earlier, every option's win% is within sampling noise of the others, so ranking and racing use equity.
 - **Noise counts as a tie:** an option behind the win% leader by less than `--win-tol` (1 percentage point) or less than `--win-tie-z` (1) standard errors of the paired difference is tied with it, and equity picks among the tied options. Before this, win mode gave up about 11.5 points per move in late blowouts for about 0.5% win (the self-play log of moves where win mode and weighted mode disagree showed this), while in close pre-endgames it traded 6–9 points for 3–5% win, as intended.
 
+With those two guards, the late-blowout giveaways fell from 66% to 27.5% of moves. The rest came from racing: in a blowout every option is near 99.9% to win with a tiny standard error, so racing dropped the highest-equity move over a 0.3% gap before the tie rule saw it. In win mode, racing now drops a candidate only when it is clearly more than `win_tol` behind.
+
 Changing how much the opponent's reply counts (`wopp1+wtail0`) made no measurable difference (see the results), so it was not the cause.
 
 ## End of the game
@@ -117,6 +119,7 @@ Every two games use the same tile sequence with the seats swapped. "±" is 1 sta
 | sim2 (simulation + inference) vs static | 120 | 70-50-0 | +13.5 ± 8.7 |
 | static + endgame & pre-endgame solvers vs static without (SPRT 0,15; 0.5 s / 1 s budgets) | 258 | 134-120-1 | +8.3 ± 5.6; **Elo +21 (95% CI +5 to +37), H1 accepted** |
 | sim2 + win mode vs sim2 weighted (SPRT 0,15; stopped by time limit; before the fixes below) | 426 | 218-207-1 | −7.8 ± 4.9; LLR +0.12, no decision |
+| sim2 + win mode (win% only late, noise ties by equity) vs sim2 weighted (SPRT 0,15) | 330 | 170-158-2 | −0.4 ± 5.6; Elo +13 (95% CI −1 to +27), LLR +1.54, no decision |
 | sim2 counting opponent fully (`wopp1+wtail0`) vs default weights (SPRT 0,15) | 330 | 168-161-1 | +2.3 ± 4.8; Elo +7 (95% CI −22 to +37), no decision |
 
 Leave valuation is worth about 33 points per game, and that result is solid. The trained values are as good as the heuristic but no better on ENABLE.
