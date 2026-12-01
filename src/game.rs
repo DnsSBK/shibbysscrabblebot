@@ -39,7 +39,8 @@ impl Player {
             n += &format!("+s{}", c.samples);
         }
         let d = Config::default();
-        for (v, dv, tag) in [(c.w_opp, d.w_opp, "wopp"), (c.w_tail, d.w_tail, "wtail"), (c.w_next, d.w_next, "wnext")] {
+        let win_extra = if c.mode == crate::strategy::Mode::WinProb { [(c.win_bag as f64, d.win_bag as f64, "winbag"), (c.win_tol, d.win_tol, "wintol")] } else { [(0.0, 0.0, ""), (0.0, 0.0, "")] };
+        for (v, dv, tag) in [(c.w_opp, d.w_opp, "wopp"), (c.w_tail, d.w_tail, "wtail"), (c.w_next, d.w_next, "wnext")].into_iter().chain(win_extra) {
             if v != dv {
                 n += &format!("+{tag}{v}");
             }

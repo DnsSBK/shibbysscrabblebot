@@ -67,6 +67,9 @@ strategy:
   --no-endgame, --no-peg  turn those solvers off
   --mode weighted|lexi|win  weighted equity (default), strict priority order, or win probability
   --spread N              your score minus the opponent's before this move (for win%; default 0)
+  --win-bag N             win mode only once the bag has <= N tiles; equity before (default 20)
+  --win-tol X             win% gaps below X are ties, broken by equity (default 0.01)
+  --win-tie-z X           ... as are gaps within X paired standard errors (default 1)
   --winprob FILE          win-probability model from train-winprob (default: built-in fit)
   --no-race               simulate every candidate for all samples (no early dropping)
   --race-z X              drop a candidate X standard errors behind the leader (default 3)
@@ -78,7 +81,8 @@ self-play / training:
   --games N               games (selfplay default 10, train-leaves default 2000)
   --a SPEC, --b SPEC      TYPE[+MOD...]: TYPE = greedy | static | sim1 | sim2,
                           MOD = noend | nopeg | noinfer | noexch | win | norace |
-                          s<N> (max samples, e.g. s64) | wopp<X> | wtail<X> | wnext<X>
+                          s<N> (max samples, e.g. s64) | wopp<X> | wtail<X> | wnext<X> |
+                          winbag<N> | wintol<X>
                           (defaults sim2 vs greedy)
   --parallel N            games played at once (default: all cores; cores are shared out)
   --sprt ELO0,ELO1        stop early once a sequential probability ratio test decides
@@ -185,6 +189,9 @@ fn main() {
     if args.flag("--no-race") { cfg.race = false; }
     if let Some(v) = args.value("--race-z") { cfg.race_z = v; }
     if let Some(v) = args.value("--sim-ms") { cfg.sim_ms = v; }
+    if let Some(v) = args.value("--win-bag") { cfg.win_bag = v; }
+    if let Some(v) = args.value("--win-tol") { cfg.win_tol = v; }
+    if let Some(v) = args.value("--win-tie-z") { cfg.win_tie_z = v; }
     let leaves_b = match args.value::<String>("--leaves-b") {
         Some(path) => {
             let text = std::fs::read_to_string(&path).unwrap_or_else(|e| die(&format!("{path}: {e}")));
@@ -301,12 +308,14 @@ fn player(spec: &str, cfg: &Config) -> Player {
             "noinfer" => c.infer = false,
             "noexch" => c.exchanges = false,
             "win" => c.mode = Mode::WinProb,
+            m if m.starts_with("winbag") && m[6..].parse::<usize>().is_ok() => c.win_bag = m[6..].parse().unwrap(),
+            m if m.starts_with("wintol") && m[6..].parse::<f64>().is_ok() => c.win_tol = m[6..].parse().unwrap(),
             m if m.starts_with("wopp") && m[4..].parse::<f64>().is_ok() => c.w_opp = m[4..].parse().unwrap(),
             m if m.starts_with("wtail") && m[5..].parse::<f64>().is_ok() => c.w_tail = m[5..].parse().unwrap(),
             m if m.starts_with("wnext") && m[5..].parse::<f64>().is_ok() => c.w_next = m[5..].parse().unwrap(),
             m if m.starts_with('s') && m[1..].parse::<usize>().is_ok() => c.samples = m[1..].parse().unwrap(),
             "norace" => c.race = false,
-            _ => die(&format!("unknown player modifier {m} (noend|nopeg|noinfer|noexch|win|norace|s<N>|wopp<X>|wtail<X>|wnext<X>)")),
+            _ => die(&format!("unknown player modifier {m} (noend|nopeg|noinfer|noexch|win|norace|s<N>|wopp<X>|wtail<X>|wnext<X>|winbag<N>|wintol<X>)")),
         }
     }
     Player::Bot(c)

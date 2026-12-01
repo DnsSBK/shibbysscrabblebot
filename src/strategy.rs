@@ -146,6 +146,15 @@ pub struct Config {
     pub race_z: f64,
     /// Stop simulating after this long (0 = only `samples` limits it).
     pub sim_ms: u64,
+    /// Win mode only applies once the bag has at most this many tiles; before
+    /// that, actions are ranked by weighted equity.
+    pub win_bag: usize,
+    /// Win% differences smaller than this (absolute, 0.01 = 1 point) are ties,
+    /// broken by equity.
+    pub win_tol: f64,
+    /// ... and so are differences within this many standard errors of the
+    /// paired (same racks) win% difference to the leader.
+    pub win_tie_z: f64,
     pub mode: Mode,
     pub threads: usize,
     pub seed: u64,
@@ -173,6 +182,9 @@ impl Default for Config {
             race: true,
             race_z: 3.0,
             sim_ms: 0,
+            win_bag: 20,
+            win_tol: 0.01,
+            win_tie_z: 1.0,
             mode: Mode::Weighted,
             threads: std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1),
             seed: 0x5C2A_BB1E,
@@ -207,6 +219,8 @@ pub struct Evaluation {
     pub samples: usize,
     /// Dropped early by racing: statistically worse than the leader.
     pub pruned: bool,
+    /// Standard error of this action's paired win% difference to the win% leader.
+    pub win_gap_se: f64,
 }
 
 /// A win-mode decision that differs from what weighted equity would pick.
@@ -490,6 +504,14 @@ fn decide_inner(g: &Gaddag, k: &Knowledge, board: &Board, my_rack: &Rack, cfg: &
     let (leaves, opp_last, spread) = (k.leaves, k.opp_last, k.spread as f64);
     let pool = unseen_pool(board, my_rack);
     let bag = pool.len() - pool.len().min(RACK_SIZE);
+    // Win% only decides late in the game; earlier, rank (and race) by equity.
+    let early;
+    let cfg = if cfg.mode == Mode::WinProb && bag > cfg.win_bag {
+        early = Config { mode: Mode::Weighted, ..cfg.clone() };
+        &early
+    } else {
+        cfg
+    };
     let an0 = Analysis::new(board, g);
     let moves = moves_from(g, &an0, my_rack);
     let total_moves = moves.len();
@@ -524,6 +546,7 @@ fn decide_inner(g: &Gaddag, k: &Knowledge, board: &Board, my_rack: &Rack, cfg: &
             },
             samples: 0,
             pruned: false,
+            win_gap_se: 0.0,
         }
     };
     let mut plays: Vec<Evaluation> = moves.into_iter().map(|m| static_eval(Action::Play(m))).collect();
@@ -581,11 +604,7 @@ fn decide_inner(g: &Gaddag, k: &Knowledge, board: &Board, my_rack: &Rack, cfg: &
         pc.extend(by_score.into_iter().take(3).cloned());
         pc.push(static_eval(Action::Pass));
         let splits = preendgame::evaluate(g, leaves, board, &pool, &mut pc, spread, cfg);
-        if cfg.mode == Mode::WinProb {
-            pc.sort_by(|a, b| b.win.total_cmp(&a.win).then_with(|| b.equity.total_cmp(&a.equity)));
-        } else {
-            pc.sort_by(|a, b| b.equity.total_cmp(&a.equity));
-        }
+        rank(&mut pc, cfg);
         return Decision {
             bag,
             spread: k.spread,
@@ -627,7 +646,7 @@ fn decide_inner(g: &Gaddag, k: &Knowledge, board: &Board, my_rack: &Rack, cfg: &
         .collect();
     let ctx = Ctx { g, leaves, win: k.win, spread, an0: &an0, board, cfg, bag, opp_racks, bag_orders };
     let (mut evaluations, rounds) = race(&ctx, cands);
-    rank(&mut evaluations, cfg.mode);
+    rank(&mut evaluations, cfg);
     let live = evaluations.iter().filter(|e| !e.pruned).count();
     Decision {
         bag,
@@ -638,7 +657,11 @@ fn decide_inner(g: &Gaddag, k: &Knowledge, board: &Board, my_rack: &Rack, cfg: &
         opp_racks: ctx.opp_racks,
         exact_opponent_rack: bag == 0,
         inference_ess,
-        phase: format!("{}-ply simulation, {rounds} samples max, {live} options left after racing", cfg.plies),
+        phase: format!(
+            "{}-ply simulation, {rounds} samples max, {live} options left after racing{}",
+            cfg.plies,
+            if cfg.mode == Mode::WinProb { "; ranked by win% (equity breaks ties)" } else { "" }
+        ),
     }
 }
 
@@ -806,10 +829,29 @@ fn race(ctx: &Ctx, cands: Vec<Evaluation>) -> (Vec<Evaluation>, usize) {
             break;
         }
     }
+    // Paired standard error of each candidate's win% gap to the win% leader.
+    let mut gap_se = vec![0.0; cs.len()];
+    if cfg.mode == Mode::WinProb {
+        let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len().max(1) as f64;
+        if let Some(lead) = (0..cs.len()).filter(|&i| cs[i].live).max_by(|&a, &b| mean(&cs[a].win).total_cmp(&mean(&cs[b].win))) {
+            for i in 0..cs.len() {
+                let n = cs[i].win.len().min(cs[lead].win.len());
+                if i == lead || n < 2 {
+                    continue;
+                }
+                let d: Vec<f64> = (0..n).map(|j| cs[i].win[j] - cs[lead].win[j]).collect();
+                let m = mean(&d);
+                let var = d.iter().map(|x| (x - m).powi(2)).sum::<f64>() / (n - 1) as f64;
+                gap_se[i] = (var / n as f64).sqrt();
+            }
+        }
+    }
     let evals = cs
         .into_iter()
-        .map(|c| {
+        .zip(gap_se)
+        .map(|(c, se)| {
             let mut e = c.e;
+            e.win_gap_se = se;
             let k = c.opp.len().max(1);
             let nf = k as f64;
             let mut replies = c.opp.clone();
@@ -837,16 +879,31 @@ fn race(ctx: &Ctx, cands: Vec<Evaluation>) -> (Vec<Evaluation>, usize) {
     (evals, done)
 }
 
-fn rank(evals: &mut [Evaluation], mode: Mode) {
+/// In win mode: is `e` within noise of the best win% among `best` (see `win_tol`, `win_tie_z`)?
+fn win_tied(e: &Evaluation, best: f64, cfg: &Config) -> bool {
+    !e.pruned && best - e.win <= (cfg.win_tie_z * e.win_gap_se).max(cfg.win_tol)
+}
+
+fn rank(evals: &mut [Evaluation], cfg: &Config) {
     // Candidates dropped by racing go after the survivors.
-    match mode {
+    match cfg.mode {
         Mode::Weighted => evals.sort_by(|a, b| a.pruned.cmp(&b.pruned).then_with(|| b.equity.total_cmp(&a.equity))),
-        Mode::WinProb => evals.sort_by(|a, b| {
-            a.pruned
-                .cmp(&b.pruned)
-                .then_with(|| b.win.total_cmp(&a.win))
-                .then_with(|| b.equity.total_cmp(&a.equity))
-        }),
+        Mode::WinProb => {
+            // Actions tied with the win% leader (within noise) come first, by
+            // equity; then the rest by win%; then those dropped by racing.
+            let best = evals.iter().filter(|e| !e.pruned).map(|e| e.win).fold(f64::NEG_INFINITY, f64::max);
+            let tier = |e: &Evaluation| if e.pruned { 2 } else if win_tied(e, best, cfg) { 0 } else { 1 };
+            evals.sort_by(|a, b| {
+                let (ta, tb) = (tier(a), tier(b));
+                ta.cmp(&tb).then_with(|| {
+                    if ta == 0 {
+                        b.equity.total_cmp(&a.equity)
+                    } else {
+                        b.win.total_cmp(&a.win).then_with(|| b.equity.total_cmp(&a.equity))
+                    }
+                })
+            });
+        }
         Mode::Lexicographic { score_tol, opp_tol } => {
             let live = |e: &Evaluation| !e.pruned;
             let best = evals.iter().filter(|e| live(e)).map(|e| e.my_points).fold(f64::NEG_INFINITY, f64::max);
@@ -899,6 +956,41 @@ mod tests {
         let mut small = Rack::default();
         small.counts[4] = 3;
         assert_eq!(sample_racks(&small, 50, &mut rng), vec![small]);
+    }
+
+    #[test]
+    fn win_mode_breaks_noise_ties_by_equity() {
+        let cfg = Config { mode: Mode::WinProb, ..Config::default() };
+        let mk = |label: &str, win: f64, equity: f64, se: f64| Evaluation {
+            action: Action::Exchange(Rack::parse(label).unwrap()),
+            leave: Rack::default(),
+            leave_value: 0.0,
+            static_equity: equity,
+            opp_mean: 0.0,
+            opp_tail: 0.0,
+            p_big: 0.0,
+            next_mean: 0.0,
+            out_bonus: 0,
+            my_points: equity,
+            equity,
+            upper_bound: false,
+            win: win,
+            samples: 128,
+            pruned: false,
+            win_gap_se: se,
+        };
+        // B is 0.5 points of win% behind A: a tie, so B's higher equity wins.
+        let mut v = vec![mk("A", 0.600, 10.0, 0.0), mk("B", 0.595, 20.0, 0.002)];
+        rank(&mut v, &cfg);
+        assert_eq!(v[0].action.label(), "-B");
+        // C is 5 points ahead: a real difference, so C wins despite low equity.
+        let mut v = vec![mk("A", 0.600, 10.0, 0.003), mk("B", 0.595, 20.0, 0.003), mk("C", 0.650, 0.0, 0.0)];
+        rank(&mut v, &cfg);
+        assert_eq!(v[0].action.label(), "-C");
+        // A 3-point gap with a 4-point standard error is still noise.
+        let mut v = vec![mk("A", 0.650, 0.0, 0.0), mk("B", 0.620, 30.0, 0.04)];
+        rank(&mut v, &cfg);
+        assert_eq!(v[0].action.label(), "-B");
     }
 
     #[test]
