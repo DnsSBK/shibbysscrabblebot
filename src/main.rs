@@ -40,6 +40,7 @@ commands:
   moves                   list every legal move for --rack on --board (coord word score)
   selfplay                bot --a vs bot --b, alternating who starts
   train-leaves            learn leave values from self-play, write them to --out
+  train-superleaves       learn a value for every common leave (on top of --leaves), write to --out
   train-winprob           fit the win-probability model from self-play, write it to --out
   tune                    SPSA-tune parameters of bot --a by self-play (see --params)
 
@@ -102,6 +103,8 @@ self-play / training:
   --iters N               tune: iterations, 2 games each (default 200)
   --lr X                  tune: learning rate (default 0.1)
   --rounds N              train-leaves rounds (default 3)
+  --shrink X              train-superleaves: samples the linear prior counts as (default 30)
+  --min-count N           train-superleaves: keep leaves seen at least N times (default 3)
   --lambda X              train-leaves ridge strength towards the prior (default 200)
   --out FILE              train-leaves output (default leaves.txt)
 
@@ -223,6 +226,8 @@ fn main() {
     let lambda: f64 = args.value("--lambda").unwrap_or(200.0);
     let out: String = args.value("--out").unwrap_or_else(|| "leaves.txt".into());
     let verbose = args.flag("--verbose");
+    let shrink: f64 = args.value("--shrink").unwrap_or(30.0);
+    let min_count: usize = args.value("--min-count").unwrap_or(3);
     let params_arg: Option<String> = args.value("--params");
     let iters: usize = args.value("--iters").unwrap_or(200);
     let lr: f64 = args.value("--lr").unwrap_or(0.1);
@@ -310,6 +315,11 @@ fn main() {
                 "verify with: selfplay --a {a_type}{} --b {a_type} --sprt-points 0,3",
                 tuned.iter().map(|p| format!("+{}{}", p.name.replace('_', ""), (p.value * 1000.0).round() / 1000.0)).collect::<String>()
             );
+        }
+        "train-superleaves" => {
+            let model = train::train_superleaves(&g, leaves, games.unwrap_or(100_000), rounds, shrink, min_count, &cfg);
+            std::fs::write(&out, model.save()).unwrap_or_else(|e| die(&format!("{out}: {e}")));
+            eprintln!("wrote {out}");
         }
         "train-winprob" => {
             let model = train::train_winprob(&g, &leaves, games.unwrap_or(4000), &cfg);

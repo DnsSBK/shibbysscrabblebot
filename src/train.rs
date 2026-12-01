@@ -148,3 +148,90 @@ pub fn train_winprob(g: &Gaddag, leaves: &LeaveModel, games: usize, cfg: &Config
     }
     fit
 }
+
+/// Learn superleaves: one value per leave, from static self-play.
+///
+/// Each turn with tiles left in the bag gives a TD(0) target for the leave L it
+/// kept, y = next score + V(next leave), as in `train`. A leave's value is the
+/// linear prior plus its mean residual, shrunk towards the prior:
+///     V(L) = linear(L) + Σ (y − b − linear(L)) / (n_L + shrink)
+/// where b centres the residuals. A rarely seen leave stays near the prior;
+/// one seen thousands of times gets its own average. Leaves seen fewer than
+/// `min_count` times are left out and use the prior. Each round re-plays games
+/// with the improved values, so the targets improve too.
+pub fn train_superleaves(
+    g: &Gaddag,
+    mut model: LeaveModel,
+    games: usize,
+    rounds: usize,
+    shrink: f64,
+    min_count: usize,
+    cfg: &Config,
+) -> LeaveModel {
+    use crate::leave::{leave_key, LeaveTable, MAX_LEAVE};
+    use std::collections::HashMap;
+    let bot = Player::Bot(Config { plies: 0, threads: 1, endgame_ms: 0, peg_ms: 0, ..cfg.clone() });
+    let win = crate::winprob::WinModel::default();
+    const CHUNK: usize = 4000;
+    for round in 0..rounds {
+        let t = std::time::Instant::now();
+        // key -> (sum of y − linear, count, a rack with that leave)
+        let mut acc: HashMap<u32, (f64, u32, crate::tiles::Rack)> = HashMap::new();
+        let (mut total, mut count) = (0.0f64, 0usize);
+        let mut done = 0;
+        while done < games {
+            let n = CHUNK.min(games - done);
+            let seeds: Vec<u64> = (0..n as u64).map(|i| cfg.seed ^ (0x5EAF << 32) ^ ((round as u64) << 40) ^ (done as u64 + i)).collect();
+            let histories = par_map(&seeds, cfg.threads, |&s| play_game(g, [&model, &model], &win, [&bot, &bot], s, false).history);
+            for h in &histories {
+                for p in 0..2 {
+                    let turns: Vec<_> = h.iter().filter(|t| t.player == p).collect();
+                    for w in turns.windows(2) {
+                        let (t, next) = (w[0], w[1]);
+                        let len = t.leave.len();
+                        if t.bag_after == 0 || len == 0 || len > MAX_LEAVE {
+                            continue;
+                        }
+                        let y = next.score as f64 + if next.bag_after > 0 { model.value(&next.leave) } else { 0.0 };
+                        let r = y - model.linear(&t.leave);
+                        let e = acc.entry(leave_key(&t.leave)).or_insert((0.0, 0, t.leave));
+                        e.0 += r;
+                        e.1 += 1;
+                        total += r;
+                        count += 1;
+                    }
+                }
+            }
+            done += n;
+        }
+        let b = total / count.max(1) as f64;
+        let mut table = LeaveTable::default();
+        let mut covered = 0usize;
+        for (&k, &(sum, n, rack)) in &acc {
+            if (n as usize) < min_count {
+                continue;
+            }
+            covered += n as usize;
+            let v = model.linear(&rack) + (sum - b * n as f64) / (n as f64 + shrink);
+            table.insert(k, v as f32);
+        }
+        model.table = Some(std::sync::Arc::new(table));
+        eprintln!(
+            "round {}: {games} games, {count} leaves ({} distinct), {} kept (n >= {min_count}, {:.1}% of samples), offset {b:.1}, {:.1?}",
+            round + 1,
+            acc.len(),
+            model.table.as_ref().unwrap().len(),
+            100.0 * covered as f64 / count.max(1) as f64,
+            t.elapsed()
+        );
+        let show: Vec<String> = ["?", "S", "ERS", "ING", "AEINST", "?S", "Q", "QU", "UU", "VV", "IIU", "EEE", "CH", "RT"]
+            .iter()
+            .map(|s| {
+                let r = crate::tiles::Rack::parse(s).unwrap();
+                format!("{s} {:+.1} (lin {:+.1}, n {})", model.value(&r), model.linear(&r), acc.get(&leave_key(&r)).map_or(0, |e| e.1))
+            })
+            .collect();
+        eprintln!("  {}", show.join(" | "));
+    }
+    model
+}
