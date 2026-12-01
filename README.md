@@ -57,7 +57,11 @@ Pass the current score difference with `--spread` (self-play does it automatical
 - **Pre-endgame:** the share of (rack, bag) splits in which you finish ahead.
 - **Endgame:** the solved outcome, which is exact.
 
-`--mode win` (bot modifier `+win`) ranks by win%, and equity breaks ties in blowouts.
+`--mode win` (bot modifier `+win`) ranks by win%, with two guards added after the first test lost points:
+- **Only late:** win% is used once the bag holds `--win-bag` (20) tiles or fewer. Earlier, every option's win% is within sampling noise of the others, so ranking and racing use equity.
+- **Noise counts as a tie:** an option behind the win% leader by less than `--win-tol` (1 percentage point) or less than `--win-tie-z` (1) standard errors of the paired difference is tied with it, and equity picks among the tied options. Before this, win mode gave up about 11.5 points per move in late blowouts for about 0.5% win (the self-play log of moves where win mode and weighted mode disagree showed this), while in close pre-endgames it traded 6–9 points for 3–5% win, as intended.
+
+Changing how much the opponent's reply counts (`wopp1+wtail0`) made no measurable difference (see the results), so it was not the cause.
 
 ## End of the game
 
@@ -87,7 +91,7 @@ The leave model is linear in four kinds of feature: holding a given tile, each d
 
 ## Verification
 
-- `cargo test` runs 15 unit tests: GADDAG membership and cross-sets, scoring, blanks, hooks, hypergeometric odds, rack sampling, exchange enumeration, leave features and save/load, pre-endgame split weights, the endgame search against brute-force minimax, incremental analysis against full analysis over 5 dense random games, and the win model's shape and parameter recovery.
+- `cargo test` runs 16 unit tests, including win mode's tie rule: GADDAG membership and cross-sets, scoring, blanks, hooks, hypergeometric odds, rack sampling, exchange enumeration, leave features and save/load, pre-endgame split weights, the endgame search against brute-force minimax, incremental analysis against full analysis over 5 dense random games, and the win model's shape and parameter recovery.
 - **Incremental analysis.** `Analysis::after` recomputes only the rows and columns a move can change (its own lines, and the lines through the empty squares at both ends of the runs it joins). On a real ENABLE game it took 13 µs per move against 51 µs for a full recompute, with identical results. Move generation dominates the midgame, though (586 µs for a 7-tile rack), so the simulation gets only about 5% faster. The endgame search, with small racks (31 µs for 3 tiles), gains much more. Run the benchmark with `WORDS=words.txt cargo test --release bench_ -- --ignored --nocapture`.
 - The move generator was cross-checked against the Python prototype across 102 positions. Every move, coordinate and score was identical.
 - ENABLE (173k words) builds a 6.4 MB GADDAG in about 1 s. A full 2-ply decision takes about 0.6 s on 4 cores.
@@ -112,7 +116,8 @@ Every two games use the same tile sequence with the seats swapped. "±" is 1 sta
 | trained vs heuristic leave (both static) | 600 | 298-298-4 | +0.0 ± 3.7 |
 | sim2 (simulation + inference) vs static | 120 | 70-50-0 | +13.5 ± 8.7 |
 | static + endgame & pre-endgame solvers vs static without (SPRT 0,15; 0.5 s / 1 s budgets) | 258 | 134-120-1 | +8.3 ± 5.6; **Elo +21 (95% CI +5 to +37), H1 accepted** |
-| sim2 + win mode vs sim2 weighted (SPRT 0,15; stopped by time limit) | 426 | 218-207-1 | −7.8 ± 4.9; LLR +0.12, no decision |
+| sim2 + win mode vs sim2 weighted (SPRT 0,15; stopped by time limit; before the fixes below) | 426 | 218-207-1 | −7.8 ± 4.9; LLR +0.12, no decision |
+| sim2 counting opponent fully (`wopp1+wtail0`) vs default weights (SPRT 0,15) | 330 | 168-161-1 | +2.3 ± 4.8; Elo +7 (95% CI −22 to +37), no decision |
 
 Leave valuation is worth about 33 points per game, and that result is solid. The trained values are as good as the heuristic but no better on ENABLE.
 
