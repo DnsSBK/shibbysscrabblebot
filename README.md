@@ -1,6 +1,6 @@
 # scrabble-bot
 
-A Rust rewrite of the Python prototype in `prototype/scrabble_movegen.py`. It uses the same GADDAG move generator and adds rack-leave valuation, opponent-rack inference, 2-ply simulation, exchanges, an endgame solver, a pre-endgame solver and a statistical testing harness. It has no dependencies.
+A Rust rewrite of the Python prototype in `prototype/scrabble_movegen.py`. It uses the same GADDAG move generator and adds rack-leave valuation, opponent-rack inference, a 2-ply simulation with racing, win-probability evaluation, exchanges, an endgame solver, a pre-endgame solver and a statistical testing harness. It has no dependencies.
 
 ```bash
 cargo build --release
@@ -11,6 +11,8 @@ $B words.txt moves --board examples/midgame.txt --rack AEDLOT?
 $B words.txt selfplay --games 40 --a sim2 --b greedy [--verbose] [--start N  # resume at game N]
 $B words.txt selfplay --a static --b static+noend+nopeg --sprt 0,15   # test a change until it is decided
 $B words.txt train-leaves --games 3000 --rounds 3 --out leaves/mywords.txt
+$B words.txt train-winprob --games 4000 --leaves leaves/mywords.txt --out winprob/mywords.txt
+$B words.txt analyze --board examples/midgame.txt --rack EIQRSTU --spread -40 --mode win
 $B words.txt analyze ... --leaves leaves/mywords.txt
 ```
 
@@ -23,9 +25,11 @@ $B words.txt analyze ... --leaves leaves/mywords.txt
    - With no other information, the opponent holds a uniform draw from the pool. `analyze` prints the exact hypergeometric odds for each letter.
    - With their last play (`--opp-last`, or automatically in self-play), the bot infers what they kept. A leave that would have allowed a much better play than the one they made is unlikely. Each possible kept leave K is weighted by `exp(−(best equity with K + played tiles − equity of their play) / τ)`. The kept leaves are resampled by weight, and their newly drawn tiles are added uniformly. For example, after JOKERS the inferred odds of them holding Z, X, U or a blank fall, and a second E becomes more likely.
    - Once the bag is empty, the opponent's rack is known exactly.
-3. **2-ply simulation.** For each candidate and each sampled opponent rack (64 by default, the same racks for every candidate):
+3. **2-ply simulation.** For each candidate and each sampled opponent rack (up to 128, the same racks for every candidate):
    - ply 1: the opponent makes their best play by score + leave;
    - ply 2: you draw from the bag (with the same bag order for every candidate) and make your best play by score + leave.
+
+   **Racing** (similar to Macondo's stopping condition): samples run in rounds of 16. From 32 samples on, any candidate whose paired difference to the current leader (same racks, same bags) is more than 3 standard errors below zero is dropped (`--race-z`). The remaining samples go to the close decisions; in `analyze`, dropped options show their sample count followed by `x`. `--sim-ms` adds a time limit, and `--no-race` turns racing off.
 4. **Ranking, in your priority order:**
    | priority | term | weight |
    |---|---|---|
@@ -33,9 +37,27 @@ $B words.txt analyze ... --leaves leaves/mywords.txt
    | 2 — opponent's score | their expected reply (`opp avg`) | `--w-opp` 0.5 |
    | 3 — their big plays | mean of their worst 10% of replies above their average (`opp tail`); `P(big)` = chance of 50+ | `--w-tail` 0.25 |
 
-   `--mode lexi` applies these strictly in order instead of weighting them. It keeps actions within 3 points of the best on priority 1, then those within 2 of the lowest `opp avg`, then picks the smallest tail. `--plies 0` uses static equity only and `--plies 1` stops after the opponent's reply.
+   `--mode win` ranks by **win probability** instead (see below), and `--mode lexi` applies the priorities strictly in order instead of weighting them. It keeps actions within 3 points of the best on priority 1, then those within 2 of the lowest `opp avg`, then picks the smallest tail. `--plies 0` uses static equity only and `--plies 1` stops after the opponent's reply.
 
 The last few turns are handled differently: see the next section.
+
+## Win probability (`src/winprob.rs`)
+
+Points matter more in a close game than in a blowout. The win model gives P(win) for the player who has just moved, from the spread and the tiles left in the bag:
+
+`P = 1 / (1 + exp(−(spread + c) / (s0 + s1·√bag)))`
+
+- `c` is the cost of the opponent moving next.
+- `s0 + s1·√bag` is how much the spread can still swing.
+
+`train-winprob` fits (c, s0, s1) by maximum likelihood on positions from self-play. `winprob/enable.txt`, fitted on 4,000 games (90k positions), gives c = −15.4, s0 = 12.5 and s1 = 4.4. Its log-loss is 0.435, against 0.693 for always guessing 50%. Predicted win rates match the actual ones to within 1–3% in every decile. These values are also the built-in default.
+
+Pass the current score difference with `--spread` (self-play does it automatically). Each phase then gets a win estimate:
+- **Simulation:** each sample's end position is scored by the model.
+- **Pre-endgame:** the share of (rack, bag) splits in which you finish ahead.
+- **Endgame:** the solved outcome, which is exact.
+
+`--mode win` (bot modifier `+win`) ranks by win%, and equity breaks ties in blowouts.
 
 ## End of the game
 
@@ -65,7 +87,8 @@ The leave model is linear in four kinds of feature: holding a given tile, each d
 
 ## Verification
 
-- `cargo test` runs 12 unit tests: GADDAG membership and cross-sets, scoring, blanks, hooks, hypergeometric odds, rack sampling, exchange enumeration, leave features and save/load, pre-endgame split weights, and the endgame search against brute-force minimax.
+- `cargo test` runs 15 unit tests: GADDAG membership and cross-sets, scoring, blanks, hooks, hypergeometric odds, rack sampling, exchange enumeration, leave features and save/load, pre-endgame split weights, the endgame search against brute-force minimax, incremental analysis against full analysis over 5 dense random games, and the win model's shape and parameter recovery.
+- **Incremental analysis.** `Analysis::after` recomputes only the rows and columns a move can change (its own lines, and the lines through the empty squares at both ends of the runs it joins). On a real ENABLE game it took 13 µs per move against 51 µs for a full recompute, with identical results. Move generation dominates the midgame, though (586 µs for a 7-tile rack), so the simulation gets only about 5% faster. The endgame search, with small racks (31 µs for 3 tiles), gains much more. Run the benchmark with `WORDS=words.txt cargo test --release bench_ -- --ignored --nocapture`.
 - The move generator was cross-checked against the Python prototype across 102 positions. Every move, coordinate and score was identical.
 - ENABLE (173k words) builds a 6.4 MB GADDAG in about 1 s. A full 2-ply decision takes about 0.6 s on 4 cores.
 
@@ -75,7 +98,7 @@ Modelled on Stockfish's fishtest:
 - **Paired games:** games 2k and 2k+1 use the same tile sequence with the seats swapped, which cancels most of the draw luck.
 - **Parallel games:** `--parallel N` (default: all cores) plays N games at once and splits the cores between them.
 - **SPRT:** `--sprt ELO0,ELO1` keeps playing until a sequential probability ratio test accepts "a is ELO1 stronger" (H1) or "a is not" (H0), with 5% error rates (`--sprt-alpha`). `--games` is the cap. The test uses the normal approximation of the pentanomial model over pair scores. The summary also prints an Elo estimate with a 95% confidence interval.
-- **Bot specs:** `TYPE[+MOD...]`, where TYPE is `greedy`, `static`, `sim1` or `sim2`, and the modifiers `noend`, `nopeg`, `noinfer` and `noexch` turn individual features off. That makes A/B tests one-liners, e.g. `--a sim2 --b sim2+noinfer`.
+- **Bot specs:** `TYPE[+MOD...]`, where TYPE is `greedy`, `static`, `sim1` or `sim2`. The modifiers `noend`, `nopeg`, `noinfer`, `noexch` and `norace` turn individual features off, `win` ranks by win probability, and `s<N>` sets the maximum number of samples. That makes A/B tests one-liners, e.g. `--a sim2 --b sim2+noinfer`.
 - **Resuming:** `--start N` resumes an interrupted run on the same seeds. With time-limited endgame search, a resumed game can differ slightly, because search depth depends on machine load.
 
 ## Self-play results (ENABLE)
