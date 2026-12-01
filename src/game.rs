@@ -1,0 +1,133 @@
+//! Self-play between bots, with the turn history needed to train leave values.
+
+use crate::board::{generate_moves, Board};
+use crate::gaddag::Gaddag;
+use crate::leave::LeaveModel;
+use crate::rng::Rng;
+use crate::strategy::{decide, Action, Config, OppLast};
+use crate::tiles::*;
+
+#[derive(Clone)]
+pub enum Player {
+    /// Always plays the top-scoring move; never exchanges.
+    Greedy,
+    /// `decide` with this config (`plies = 0` is a static score + leave bot).
+    Bot(Config),
+}
+
+impl Player {
+    pub fn name(&self) -> String {
+        match self {
+            Player::Greedy => "greedy".into(),
+            Player::Bot(c) if c.plies == 0 => "static".into(),
+            Player::Bot(c) => format!("sim{}", c.plies),
+        }
+    }
+
+    /// Only uses what a real player can see: the board, its rack and the opponent's last play.
+    fn choose(&self, g: &Gaddag, leaves: &LeaveModel, board: &Board, rack: &Rack, last: Option<&OppLast>, turn_seed: u64) -> Option<Action> {
+        match self {
+            Player::Greedy => generate_moves(g, board, rack).into_iter().next().map(Action::Play),
+            Player::Bot(cfg) => {
+                let cfg = Config { seed: cfg.seed ^ turn_seed, ..cfg.clone() };
+                decide(g, leaves, board, rack, last, &cfg).evaluations.into_iter().next().map(|e| e.action)
+            }
+        }
+    }
+}
+
+pub struct Turn {
+    pub player: usize,
+    pub score: i32,
+    /// Tiles kept after the action, before drawing.
+    pub leave: Rack,
+    /// Bag size after the player drew.
+    pub bag_after: usize,
+}
+
+pub struct GameResult {
+    pub scores: [i32; 2],
+    pub history: Vec<Turn>,
+}
+
+fn refill(rack: &mut Rack, bag: &mut Vec<usize>) {
+    while rack.len() < RACK_SIZE {
+        match bag.pop() {
+            Some(t) => rack.add(t),
+            None => break,
+        }
+    }
+}
+
+/// `leaves[i]` is the leave model player `i` uses.
+pub fn play_game(g: &Gaddag, leaves: [&LeaveModel; 2], players: [&Player; 2], seed: u64, verbose: bool) -> GameResult {
+    let mut rng = Rng::new(seed);
+    let mut bag: Vec<usize> = (0..27).flat_map(|i| std::iter::repeat_n(i, TILE_COUNTS[i] as usize)).collect();
+    rng.shuffle(&mut bag);
+    let mut board = Board::new();
+    let mut racks = [Rack::default(); 2];
+    let mut scores = [0i32; 2];
+    refill(&mut racks[0], &mut bag);
+    refill(&mut racks[1], &mut bag);
+    let mut last_play: [Option<OppLast>; 2] = [None, None];
+    let mut history = Vec::new();
+    let mut scoreless = 0;
+    let mut turn = 0usize;
+
+    loop {
+        let p = turn % 2;
+        let before = racks[p];
+        let seed_t = seed.wrapping_mul(31).wrapping_add(turn as u64);
+        let mut action = players[p].choose(g, leaves[p], &board, &racks[p], last_play[1 - p].as_ref(), seed_t);
+        if matches!(action, Some(Action::Exchange(_))) && bag.len() < RACK_SIZE {
+            action = None; // illegal: fewer than 7 in the bag
+        }
+        last_play[p] = None;
+        match &action {
+            Some(Action::Play(m)) => {
+                last_play[p] = Some(OppLast { board_before: board.clone(), mv: m.clone() });
+                board.place(m);
+                scores[p] += m.score;
+                racks[p] = racks[p].minus(&m.used());
+                scoreless = 0;
+            }
+            Some(Action::Exchange(r)) => {
+                racks[p] = racks[p].minus(r);
+                scoreless += 1;
+            }
+            None => scoreless += 1,
+        }
+        let leave = racks[p];
+        refill(&mut racks[p], &mut bag);
+        if let Some(Action::Exchange(r)) = &action {
+            bag.extend(r.tiles()); // returned after drawing
+            rng.shuffle(&mut bag);
+        }
+        history.push(Turn { player: p, score: action.as_ref().map_or(0, |a| a.score()), leave, bag_after: bag.len() });
+        if verbose {
+            let what = action.as_ref().map_or("pass".to_string(), |a| a.to_string());
+            println!("P{} {:<7} {:<8} {}   [{}-{}]", p + 1, players[p].name(), before, what, scores[0], scores[1]);
+        }
+        if racks[p].is_empty() {
+            let left = racks[1 - p].value();
+            scores[p] += left;
+            scores[1 - p] -= left;
+            if verbose {
+                println!("P{} goes out, +{left} from P{}'s {}", p + 1, 2 - p, racks[1 - p]);
+            }
+            break;
+        }
+        if scoreless >= 6 {
+            for i in 0..2 {
+                scores[i] -= racks[i].value();
+            }
+            break;
+        }
+        turn += 1;
+    }
+    if verbose {
+        println!("{board}");
+        println!("Final: P1 {} - P2 {}", scores[0], scores[1]);
+    }
+    GameResult { scores, history }
+}

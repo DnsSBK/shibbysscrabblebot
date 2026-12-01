@@ -1,0 +1,555 @@
+//! Board, move generation (GADDAG anchor algorithm) and scoring.
+//!
+//! Generation is split in two phases so the opponent simulations are cheap:
+//! `Analysis::new` computes anchors, cross-check sets and cross-word scores for a
+//! board once; `for_each_move` then enumerates moves for any number of racks on
+//! that board without allocating per move.
+
+use crate::gaddag::{Gaddag, LETTER_BITS, SEP};
+use crate::tiles::*;
+use std::fmt;
+
+pub const SIZE: usize = 15;
+pub const CENTER: usize = 7;
+
+/// T = triple word, D = double word, t = triple letter, d = double letter.
+const PREMIUM: [&[u8; SIZE]; SIZE] = [
+    b"T..d...T...d..T",
+    b".D...t...t...D.",
+    b"..D...d.d...D..",
+    b"d..D...d...D..d",
+    b"....D.....D....",
+    b".t...t...t...t.",
+    b"..d...d.d...d..",
+    b"T..d...D...d..T",
+    b"..d...d.d...d..",
+    b".t...t...t...t.",
+    b"....D.....D....",
+    b"d..D...d...D..d",
+    b"..D...d.d...D..",
+    b".D...t...t...D.",
+    b"T..d...T...d..T",
+];
+
+/// (letter multiplier, word multiplier)
+#[inline]
+pub fn multipliers(r: usize, c: usize) -> (i32, i32) {
+    match PREMIUM[r][c] {
+        b'd' => (2, 1),
+        b't' => (3, 1),
+        b'D' => (1, 2),
+        b'T' => (1, 3),
+        _ => (1, 1),
+    }
+}
+
+#[derive(Clone)]
+pub struct Board {
+    pub grid: [[u8; SIZE]; SIZE],
+}
+
+impl Default for Board {
+    fn default() -> Self {
+        Board { grid: [[EMPTY; SIZE]; SIZE] }
+    }
+}
+
+impl Board {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.grid.iter().flatten().all(|&s| s == EMPTY)
+    }
+
+    pub fn place(&mut self, m: &Move) {
+        for &(r, c, sq) in &m.tiles {
+            assert_eq!(self.grid[r][c], EMPTY, "square {r},{c} already occupied");
+            self.grid[r][c] = sq;
+        }
+    }
+
+    pub fn with_move(&self, m: &Move) -> Board {
+        let mut b = self.clone();
+        b.place(m);
+        b
+    }
+
+    /// Tile counts on the board, blanks counted under `BLANK`.
+    pub fn tile_counts(&self) -> [u8; 27] {
+        let mut counts = [0u8; 27];
+        for &sq in self.grid.iter().flatten() {
+            if sq != EMPTY {
+                counts[sq_rack_index(sq)] += 1;
+            }
+        }
+        counts
+    }
+
+    /// 15 rows of 15 cells. A letter is a tile (lowercase = blank); any other
+    /// character (`.`, `-`, `_`) is an empty square. Rows may also be written with a
+    /// space between cells. Blank lines and `#` comments are skipped.
+    pub fn parse(text: &str) -> Result<Board, String> {
+        let mut b = Board::new();
+        let lines: Vec<&str> = text
+            .lines()
+            .map(|l| l.trim())
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .collect();
+        if lines.len() != SIZE {
+            return Err(format!("board needs {SIZE} rows, found {}", lines.len()));
+        }
+        for (r, line) in lines.iter().enumerate() {
+            let mut cells: Vec<char> = line.chars().collect();
+            if cells.len() == 2 * SIZE - 1 {
+                cells = cells.into_iter().step_by(2).collect();
+            }
+            if cells.len() != SIZE {
+                return Err(format!("row {} has {} cells, expected {SIZE}", r + 1, cells.len()));
+            }
+            for (c, &ch) in cells.iter().enumerate() {
+                if let Some(sq) = sq_from_char(ch) {
+                    b.grid[r][c] = sq;
+                }
+            }
+        }
+        Ok(b)
+    }
+}
+
+impl fmt::Display for Board {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "   ")?;
+        for c in 0..SIZE {
+            write!(f, " {}", (b'A' + c as u8) as char)?;
+        }
+        writeln!(f)?;
+        for r in 0..SIZE {
+            write!(f, "{:>2} ", r + 1)?;
+            for c in 0..SIZE {
+                let sq = self.grid[r][c];
+                let ch = if sq != EMPTY {
+                    sq_char(sq)
+                } else {
+                    match PREMIUM[r][c] {
+                        b'.' => '·',
+                        p => p as char,
+                    }
+                };
+                write!(f, " {ch}")?;
+            }
+            writeln!(f)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Move {
+    pub horizontal: bool,
+    pub row: usize,
+    pub col: usize,
+    /// Main word, every square (existing + new), blanks with `BLANK_BIT`.
+    pub word: Vec<u8>,
+    /// Newly placed tiles: (row, col, square).
+    pub tiles: Vec<(usize, usize, u8)>,
+    pub score: i32,
+}
+
+impl Move {
+    /// Scrabble notation: `8H` = row 8 col H across; `H8` = down.
+    pub fn coord(&self) -> String {
+        let (r, c) = ((self.row + 1).to_string(), (b'A' + self.col as u8) as char);
+        if self.horizontal {
+            format!("{r}{c}")
+        } else {
+            format!("{c}{r}")
+        }
+    }
+
+    pub fn word_string(&self) -> String {
+        self.word.iter().map(|&s| sq_char(s)).collect()
+    }
+
+    /// The rack tiles this move consumes.
+    pub fn used(&self) -> Rack {
+        let mut r = Rack::default();
+        for &(_, _, sq) in &self.tiles {
+            r.add(sq_rack_index(sq));
+        }
+        r
+    }
+}
+
+impl fmt::Display for Move {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:>4} {:<15} {:>4}", self.coord(), self.word_string(), self.score)
+    }
+}
+
+// --------------------------------------------------------------------------- //
+// Per-board precomputation
+// --------------------------------------------------------------------------- //
+
+/// One row (horizontal pass) or column (vertical pass) of the board.
+#[derive(Clone)]
+pub struct LineInfo {
+    row: [u8; SIZE],
+    /// Letters allowed on each empty square by the perpendicular word.
+    cross: [u32; SIZE],
+    /// Whether placing here forms a perpendicular word.
+    has_cross: [bool; SIZE],
+    /// Face value of the existing tiles of that perpendicular word.
+    cross_score: [i32; SIZE],
+    anchor: [bool; SIZE],
+    any_anchor: bool,
+}
+
+pub struct Analysis {
+    lines: [Vec<LineInfo>; 2], // [horizontal, vertical]
+    first_move: bool,
+}
+
+impl Analysis {
+    pub fn new(board: &Board, g: &Gaddag) -> Analysis {
+        let first_move = board.is_empty();
+        let mk = |horizontal: bool| -> Vec<LineInfo> {
+            // line `r`, position `c` -> board square
+            let at = |r: usize, c: usize| if horizontal { board.grid[r][c] } else { board.grid[c][r] };
+            (0..SIZE)
+                .map(|r| {
+                    let mut li = LineInfo {
+                        row: [EMPTY; SIZE],
+                        cross: [LETTER_BITS; SIZE],
+                        has_cross: [false; SIZE],
+                        cross_score: [0; SIZE],
+                        anchor: [false; SIZE],
+                        any_anchor: false,
+                    };
+                    let mut above = Vec::with_capacity(SIZE);
+                    let mut below = Vec::with_capacity(SIZE);
+                    for c in 0..SIZE {
+                        li.row[c] = at(r, c);
+                        if li.row[c] != EMPTY {
+                            continue;
+                        }
+                        above.clear();
+                        below.clear();
+                        let mut score = 0;
+                        let mut rr = r;
+                        while rr > 0 && at(rr - 1, c) != EMPTY {
+                            rr -= 1;
+                            above.push(sq_letter(at(rr, c)));
+                            score += sq_value(at(rr, c));
+                        }
+                        above.reverse();
+                        let mut rr = r + 1;
+                        while rr < SIZE && at(rr, c) != EMPTY {
+                            below.push(sq_letter(at(rr, c)));
+                            score += sq_value(at(rr, c));
+                            rr += 1;
+                        }
+                        let along = (c > 0 && at(r, c - 1) != EMPTY) || (c + 1 < SIZE && at(r, c + 1) != EMPTY);
+                        if !above.is_empty() || !below.is_empty() {
+                            li.has_cross[c] = true;
+                            li.cross_score[c] = score;
+                            li.cross[c] = g.cross_set(&above, &below);
+                        }
+                        li.anchor[c] = if first_move {
+                            r == CENTER && c == CENTER
+                        } else {
+                            li.has_cross[c] || along
+                        };
+                        li.any_anchor |= li.anchor[c];
+                    }
+                    li
+                })
+                .collect()
+        };
+        Analysis { lines: [mk(true), mk(false)], first_move }
+    }
+}
+
+// --------------------------------------------------------------------------- //
+// Generation
+// --------------------------------------------------------------------------- //
+
+/// A generated move, borrowed from the generator's scratch state.
+pub struct MoveView<'a> {
+    pub horizontal: bool,
+    pub line: usize,
+    pub start: usize,
+    pub end: usize,
+    pub score: i32,
+    /// Tiles left on the rack after this move (before drawing).
+    pub leave: &'a Rack,
+    cur: &'a [u8; SIZE],
+    orig: &'a [u8; SIZE],
+}
+
+impl MoveView<'_> {
+    pub fn to_move(&self) -> Move {
+        let pos = |c: usize| if self.horizontal { (self.line, c) } else { (c, self.line) };
+        let (row, col) = pos(self.start);
+        Move {
+            horizontal: self.horizontal,
+            row,
+            col,
+            word: self.cur[self.start..=self.end].to_vec(),
+            tiles: (self.start..=self.end)
+                .filter(|&c| self.orig[c] == EMPTY)
+                .map(|c| {
+                    let (r, cc) = pos(c);
+                    (r, cc, self.cur[c])
+                })
+                .collect(),
+            score: self.score,
+        }
+    }
+}
+
+struct Gen<'a, F> {
+    g: &'a Gaddag,
+    info: &'a LineInfo,
+    horizontal: bool,
+    line: usize,
+    anchor: usize,
+    cur: [u8; SIZE],
+    rack: Rack,
+    nplaced: usize,
+    f: F,
+}
+
+impl<F: FnMut(&MoveView)> Gen<'_, F> {
+    fn gen(&mut self, pos: usize, node: u32, leftmost: usize) {
+        let sq = self.info.row[pos];
+        if sq != EMPTY {
+            if let Some(n) = self.g.child(node, sq_letter(sq)) {
+                self.go_on(pos, n, leftmost);
+            }
+            return;
+        }
+        let options = self.g.letters(node) & self.info.cross[pos];
+        if options == 0 {
+            return;
+        }
+        let mut bits = options;
+        while bits != 0 {
+            let l = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            if self.rack.counts[l] > 0 {
+                self.rack.counts[l] -= 1;
+                self.nplaced += 1;
+                self.cur[pos] = l as u8;
+                let n = self.g.child(node, l as u8).unwrap();
+                self.go_on(pos, n, leftmost);
+                self.nplaced -= 1;
+                self.rack.counts[l] += 1;
+            }
+        }
+        if self.rack.counts[BLANK] > 0 {
+            self.rack.counts[BLANK] -= 1;
+            self.nplaced += 1;
+            let mut bits = options;
+            while bits != 0 {
+                let l = bits.trailing_zeros() as u8;
+                bits &= bits - 1;
+                self.cur[pos] = l | BLANK_BIT;
+                let n = self.g.child(node, l).unwrap();
+                self.go_on(pos, n, leftmost);
+            }
+            self.nplaced -= 1;
+            self.rack.counts[BLANK] += 1;
+        }
+        self.cur[pos] = EMPTY;
+    }
+
+    fn go_on(&mut self, pos: usize, node: u32, leftmost: usize) {
+        let row = &self.info.row;
+        let anchor = self.anchor;
+        if pos <= anchor {
+            // growing left from the anchor
+            let left_clear = pos == 0 || row[pos - 1] == EMPTY;
+            let right_clear = anchor == SIZE - 1 || row[anchor + 1] == EMPTY;
+            let sep = self.g.child(node, SEP);
+            if let Some(s) = sep {
+                if self.g.is_terminal(s) && left_clear && right_clear {
+                    self.record(pos, anchor);
+                }
+            }
+            // keep going left, but never onto another empty anchor (avoids duplicates)
+            if pos > 0 && (row[pos - 1] != EMPTY || !self.info.anchor[pos - 1]) {
+                self.gen(pos - 1, node, 0);
+            }
+            // cross the separator and grow right of the anchor
+            if let Some(s) = sep {
+                if left_clear && anchor < SIZE - 1 {
+                    self.gen(anchor + 1, s, pos);
+                }
+            }
+        } else {
+            let right_clear = pos == SIZE - 1 || row[pos + 1] == EMPTY;
+            if self.g.is_terminal(node) && right_clear {
+                self.record(leftmost, pos);
+            }
+            if pos < SIZE - 1 {
+                self.gen(pos + 1, node, leftmost);
+            }
+        }
+    }
+
+    fn record(&mut self, start: usize, end: usize) {
+        let info = self.info;
+        // A one-tile play that forms words both ways is found by both passes;
+        // keep the horizontal copy.
+        if !self.horizontal && self.nplaced == 1 {
+            let p = (start..=end).find(|&c| info.row[c] == EMPTY).unwrap();
+            if info.has_cross[p] {
+                return;
+            }
+        }
+        let (mut main, mut word_mult, mut cross_total) = (0, 1, 0);
+        for c in start..=end {
+            let sq = self.cur[c];
+            if info.row[c] != EMPTY {
+                main += sq_value(sq);
+                continue;
+            }
+            // premium squares only count for newly placed tiles
+            let (lm, wm) = if self.horizontal { multipliers(self.line, c) } else { multipliers(c, self.line) };
+            let v = sq_value(sq) * lm;
+            main += v;
+            word_mult *= wm;
+            if info.has_cross[c] {
+                cross_total += (info.cross_score[c] + v) * wm;
+            }
+        }
+        let bingo = if self.nplaced == RACK_SIZE { 50 } else { 0 };
+        let view = MoveView {
+            horizontal: self.horizontal,
+            line: self.line,
+            start,
+            end,
+            score: main * word_mult + cross_total + bingo,
+            leave: &self.rack,
+            cur: &self.cur,
+            orig: &info.row,
+        };
+        (self.f)(&view);
+    }
+}
+
+/// Call `f` for every legal move of `rack` on the analysed board.
+pub fn for_each_move<F: FnMut(&MoveView)>(g: &Gaddag, an: &Analysis, rack: &Rack, f: F) {
+    let passes = if an.first_move { 1 } else { 2 }; // first move: vertical = transpose of horizontal
+    let mut gen = Gen {
+        g,
+        info: &an.lines[0][0],
+        horizontal: true,
+        line: 0,
+        anchor: 0,
+        cur: [EMPTY; SIZE],
+        rack: *rack,
+        nplaced: 0,
+        f,
+    };
+    for o in 0..passes {
+        for (line, info) in an.lines[o].iter().enumerate() {
+            if !info.any_anchor {
+                continue;
+            }
+            gen.info = info;
+            gen.horizontal = o == 0;
+            gen.line = line;
+            gen.cur = info.row;
+            for a in 0..SIZE {
+                if info.anchor[a] {
+                    gen.anchor = a;
+                    gen.gen(a, g.root(), 0);
+                }
+            }
+        }
+    }
+}
+
+/// All legal moves, best score first.
+pub fn generate_moves(g: &Gaddag, board: &Board, rack: &Rack) -> Vec<Move> {
+    let an = Analysis::new(board, g);
+    let mut moves = Vec::new();
+    for_each_move(g, &an, rack, |m| moves.push(m.to_move()));
+    moves.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| b.tiles.len().cmp(&a.tiles.len())));
+    moves
+}
+
+/// The move maximising `value`, with that value. `None` if there is no legal move.
+pub fn best_by<V: FnMut(&MoveView) -> f64>(g: &Gaddag, an: &Analysis, rack: &Rack, mut value: V) -> Option<(Move, f64)> {
+    let mut best: Option<(Move, f64)> = None;
+    for_each_move(g, an, rack, |m| {
+        let v = value(m);
+        if best.as_ref().is_none_or(|(_, b)| v > *b) {
+            best = Some((m.to_move(), v));
+        }
+    });
+    best
+}
+
+/// Best value of `value` over all moves, without building `Move`s.
+pub fn best_value<V: FnMut(&MoveView) -> f64>(g: &Gaddag, an: &Analysis, rack: &Rack, mut value: V) -> Option<f64> {
+    let mut best: Option<f64> = None;
+    for_each_move(g, an, rack, |m| {
+        let v = value(m);
+        if best.is_none_or(|b| v > b) {
+            best = Some(v);
+        }
+    });
+    best
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn words() -> Gaddag {
+        Gaddag::build(["CAT", "CATS", "AT", "SCAT", "ACT", "TA", "AS", "TAX", "AX", "XI", "TAXI", "TAXIS"])
+    }
+
+    #[test]
+    fn opening_scores() {
+        let g = words();
+        let moves = generate_moves(&g, &Board::new(), &Rack::parse("TAXIS").unwrap());
+        let best = &moves[0];
+        assert_eq!(best.word_string(), "TAXIS");
+        assert!(moves.iter().all(|m| m.tiles.iter().any(|&(r, c, _)| r == CENTER && c == CENTER)));
+        // TAXIS at 8D: T on the 8D double letter, centre double word: (2+1+8+1+1)*2 = 26
+        let m = moves.iter().find(|m| m.word_string() == "TAXIS" && m.col == 3).unwrap();
+        assert_eq!(m.score, 26);
+    }
+
+    #[test]
+    fn hooks_and_cross_words() {
+        let g = words();
+        let mut b = Board::new();
+        // CAT across at 8G-8I
+        for (i, ch) in "CAT".chars().enumerate() {
+            b.grid[7][6 + i] = sq_from_char(ch).unwrap();
+        }
+        let moves = generate_moves(&g, &b, &Rack::parse("S").unwrap());
+        // S hooks CATS (8J) or SCAT (8F), or plays AS down from the A
+        let mut found: Vec<String> = moves.iter().map(|m| format!("{} {}", m.coord(), m.word_string())).collect();
+        found.sort();
+        assert_eq!(found, vec!["8F SCAT", "8G CATS", "H8 AS"]);
+        // CATS / SCAT: 3+1+1+1 = 6 (8F and 8J are plain); AS: 1 + 1 = 2 (9H plain)
+        let score = |w: &str| moves.iter().find(|m| m.word_string() == w).unwrap().score;
+        assert_eq!((score("CATS"), score("SCAT"), score("AS")), (6, 6, 2));
+    }
+
+    #[test]
+    fn blanks_score_zero() {
+        let g = words();
+        let moves = generate_moves(&g, &Board::new(), &Rack::parse("TA?").unwrap());
+        let m = moves.iter().find(|m| m.word_string() == "TAx").unwrap();
+        assert_eq!(m.tiles.len(), 3);
+        assert_eq!(m.score, 4); // (1+1+0)*2
+    }
+}

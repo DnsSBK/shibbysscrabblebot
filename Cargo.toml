@@ -1,0 +1,13 @@
+[package]
+name = "scrabble-bot"
+version = "0.1.0"
+edition = "2021"
+description = "GADDAG-based Scrabble move generator with opponent-rack modelling"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
