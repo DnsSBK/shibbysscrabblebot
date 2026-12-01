@@ -129,6 +129,7 @@ Every two games use the same tile sequence with the seats swapped. "±" is 1 sta
 | sim2 + win mode (win% only late, noise ties by equity) vs sim2 weighted (SPRT 0,15) | 330 | 170-158-2 | −0.4 ± 5.6; Elo +13 (95% CI −1 to +27), LLR +1.54, no decision |
 | ... plus racing that keeps near-ties (SPRT 0,15, same seeds) | 254 | 134-118-2 | +0.2 ± 6.1; **Elo +22 (95% CI +6 to +38), H1 accepted** — now the default |
 | static vs greedy (points SPRT 0,10; smoke test) | 50 | 36-13-1 | +46.7 (95% CI +23 to +70); H1 accepted after 50 games |
+| sim2 with SPSA-tuned weights (w_opp 0.60, w_tail 0.13, w_next 0.97, tau 8.5; 120 iterations) vs defaults (points SPRT 0,3; stopped by a container restart) | 176 | 95-79-2 | +0.5 points/game (95% CI −8.4 to +9.4), LLR −0.14; no measurable gain, defaults kept |
 | sim2 counting opponent fully (`wopp1+wtail0`) vs default weights (SPRT 0,15) | 330 | 168-161-1 | +2.3 ± 4.8; Elo +7 (95% CI −22 to +37), no decision |
 
 Leave valuation is worth about 33 points per game, and that result is solid. The trained values are as good as the heuristic but no better on ENABLE.
