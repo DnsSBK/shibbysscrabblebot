@@ -112,6 +112,7 @@ Every two games use the same tile sequence with the seats swapped. "±" is 1 sta
 | trained vs heuristic leave (both static) | 600 | 298-298-4 | +0.0 ± 3.7 |
 | sim2 (simulation + inference) vs static | 120 | 70-50-0 | +13.5 ± 8.7 |
 | static + endgame & pre-endgame solvers vs static without (SPRT 0,15; 0.5 s / 1 s budgets) | 258 | 134-120-1 | +8.3 ± 5.6; **Elo +21 (95% CI +5 to +37), H1 accepted** |
+| sim2 + win mode vs sim2 weighted (SPRT 0,15; stopped by time limit) | 426 | 218-207-1 | −7.8 ± 4.9; LLR +0.12, no decision |
 
 Leave valuation is worth about 33 points per game, and that result is solid. The trained values are as good as the heuristic but no better on ENABLE.
 
