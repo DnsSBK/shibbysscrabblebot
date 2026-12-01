@@ -76,6 +76,7 @@ strategy:
   --win-tol X             win% gaps below X are ties, broken by equity (default 0.01)
   --win-tie-z X           ... as are gaps within X paired standard errors (default 1)
   --winprob FILE          win-probability model from train-winprob (default: built-in fit)
+  --no-reuse              search every candidate's replies from scratch (same result, slower)
   --no-race               simulate every candidate for all samples (no early dropping)
   --race-z X              drop a candidate X standard errors behind the leader (default 3)
   --sim-ms N              stop simulating after N ms (default: no limit)
@@ -203,6 +204,7 @@ fn main() {
     };
     let spread: i32 = args.value("--spread").unwrap_or(0);
     if args.flag("--no-race") { cfg.race = false; }
+    if args.flag("--no-reuse") { cfg.reuse_replies = false; }
     if let Some(v) = args.value("--race-z") { cfg.race_z = v; }
     if let Some(v) = args.value("--sim-ms") { cfg.sim_ms = v; }
     if let Some(v) = args.value("--win-bag") { cfg.win_bag = v; }
@@ -368,6 +370,7 @@ fn player(spec: &str, cfg: &Config) -> Player {
             m if m.starts_with("racez") && m[5..].parse::<f64>().is_ok() => c.race_z = m[5..].parse().unwrap(),
             m if m.starts_with('s') && m[1..].parse::<usize>().is_ok() => c.samples = m[1..].parse().unwrap(),
             "norace" => c.race = false,
+            "noreuse" => c.reuse_replies = false,
             _ => die(&format!("unknown player modifier {m} (noend|nopeg|noinfer|noexch|win|weighted|norace|s<N>|wopp<X>|wtail<X>|wnext<X>|winbag<N>|wintol<X>|tau<X>|tailfrac<X>|racez<X>)")),
         }
     }

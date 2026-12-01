@@ -28,7 +28,7 @@
 //!
 //!    `Mode::Lexicographic` instead applies the priorities strictly, with tolerances.
 
-use crate::board::{best_by, best_value, moves_from, Analysis, Board, Move};
+use crate::board::{best_by, best_by_reusing, best_value, changed_lines, line_bests, moves_from, Analysis, Board, LineBests, Move, SIZE};
 use crate::winprob::WinModel;
 use crate::endgame;
 use crate::preendgame;
@@ -130,6 +130,8 @@ pub struct Config {
     pub infer: bool,
     /// Softness of the inference, in equity points.
     pub infer_tau: f64,
+    /// Reuse the opponent's reply search across candidates (exact; for testing).
+    pub reuse_replies: bool,
     /// Proposals per final sample when inferring.
     pub infer_proposals: usize,
     /// Endgame search time per decision when the bag is empty (0 = off).
@@ -174,6 +176,7 @@ impl Default for Config {
             exchanges: true,
             infer: true,
             infer_tau: 10.0,
+            reuse_replies: true,
             infer_proposals: 4,
             endgame_ms: 2000,
             peg_ms: 3000,
@@ -678,6 +681,8 @@ struct Cand {
     /// Per-sample racing objective (linear part of equity, or win).
     obj: Vec<f64>,
     live: bool,
+    /// Lines whose moves differ from the unplayed board (none for an exchange or pass).
+    changed: [[bool; SIZE]; 2],
 }
 
 impl Cand {
@@ -699,13 +704,26 @@ impl Cand {
             Action::Play(_) => ctx.bag - my_draw,
             _ => ctx.bag,
         };
-        Cand { e, board1, an1, my_draw, bag1, opp: vec![], next: vec![], win: vec![], obj: vec![], live: true }
+        let changed = match &e.action {
+            Action::Play(m) => changed_lines(&board1, m),
+            _ => [[false; SIZE]; 2],
+        };
+        Cand { e, board1, an1, my_draw, bag1, opp: vec![], next: vec![], win: vec![], obj: vec![], live: true, changed }
     }
+}
+
+/// The opponent's best play on each line of the unplayed board, for rack `i`.
+/// Every candidate changes only a few lines, so its reply search reuses the
+/// rest (`best_by_reusing`); valid while the bag keeps more than a rack of
+/// tiles after my move, so that leaves are valued the same for every candidate.
+fn reply_bases(ctx: &Ctx, range: std::ops::Range<usize>) -> Vec<LineBests> {
+    let idx: Vec<usize> = range.collect();
+    par_map(&idx, ctx.cfg.threads, |&i| line_bests(ctx.g, ctx.an0, &ctx.opp_racks[i], |m| m.score as f64 + ctx.leaves.value(m.leave)))
 }
 
 /// Simulate candidate `c` against opponent rack `i`:
 /// (opponent's reply score, my next turn as score + leave, my win probability).
-fn sample(ctx: &Ctx, c: &Cand, i: usize) -> (i32, f64, f64) {
+fn sample(ctx: &Ctx, c: &Cand, i: usize, base: Option<&LineBests>) -> (i32, f64, f64) {
     let (g, leaves, cfg, e) = (ctx.g, ctx.leaves, ctx.cfg, &c.e);
     let score = e.action.score() as f64;
     let Some(an1) = &c.an1 else {
@@ -718,11 +736,16 @@ fn sample(ctx: &Ctx, c: &Cand, i: usize) -> (i32, f64, f64) {
 
     // ply 1: opponent's best play by score + leave
     let opp_len = opp.len();
-    let reply = best_by(g, an1, opp, |m| {
-        let bag_after = bag1.saturating_sub(opp_len - m.leave.len());
-        let out = if bag1 == 0 && m.leave.is_empty() { 2 * my_stuck } else { 0 };
-        m.score as f64 + leaves.term(m.leave, bag_after) + out as f64
-    });
+    let reply = match base {
+        Some(base) if bag1 > RACK_SIZE => {
+            best_by_reusing(g, an1, opp, base, &c.changed, |m| m.score as f64 + leaves.value(m.leave))
+        }
+        _ => best_by(g, an1, opp, |m| {
+            let bag_after = bag1.saturating_sub(opp_len - m.leave.len());
+            let out = if bag1 == 0 && m.leave.is_empty() { 2 * my_stuck } else { 0 };
+            m.score as f64 + leaves.term(m.leave, bag_after) + out as f64
+        }),
+    };
     let opp_out = bag1 == 0 && reply.as_ref().is_some_and(|(m, _)| m.tiles.len() == opp_len);
     let opp_score = reply.as_ref().map_or(0, |(m, _)| m.score) + if opp_out { my_stuck } else { 0 };
     let opp_draw = reply.as_ref().map_or(0, |(m, _)| m.tiles.len()).min(bag1);
@@ -794,7 +817,12 @@ fn race(ctx: &Ctx, cands: Vec<Evaluation>) -> (Vec<Evaluation>, usize) {
     while done < n {
         let end = (done + ROUND).min(n);
         let live: Vec<usize> = (0..cs.len()).filter(|&i| cs[i].live).collect();
-        let results = par_map(&live, cfg.threads, |&ci| (done..end).map(|i| sample(ctx, &cs[ci], i)).collect::<Vec<_>>());
+        // Shared reply searches pay off once two or more candidates use them.
+        let share = cfg.reuse_replies && !ctx.an0.is_first_move() && live.len() >= 2 && ctx.bag > 2 * RACK_SIZE;
+        let bases = if share { reply_bases(ctx, done..end) } else { Vec::new() };
+        let results = par_map(&live, cfg.threads, |&ci| {
+            (done..end).map(|i| sample(ctx, &cs[ci], i, bases.get(i - done))).collect::<Vec<_>>()
+        });
         for (&ci, res) in live.iter().zip(results) {
             for (opp, next, win) in res {
                 let o = objective(ctx, &cs[ci], opp, next, win);

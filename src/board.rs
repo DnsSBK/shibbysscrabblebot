@@ -283,6 +283,29 @@ impl Analysis {
         if self.first_move {
             return Analysis::new(after, g);
         }
+        let [rows, cols] = changed_lines(after, m);
+        let mut an = Analysis { lines: [self.lines[0].clone(), self.lines[1].clone()], first_move: false };
+        for i in 0..SIZE {
+            if rows[i] {
+                an.lines[0][i] = line_info(after, g, true, i, false);
+            }
+            if cols[i] {
+                an.lines[1][i] = line_info(after, g, false, i, false);
+            }
+        }
+        an
+    }
+
+    pub fn is_first_move(&self) -> bool {
+        self.first_move
+    }
+}
+
+/// The lines whose `LineInfo` move `m` can change ([horizontal-pass rows,
+/// vertical-pass columns]), given the board `after` it was played. Every other
+/// line keeps exactly the same moves, with the same scores.
+pub fn changed_lines(after: &Board, m: &Move) -> [[bool; SIZE]; 2] {
+    {
         let mut rows = [false; SIZE]; // horizontal-pass lines to redo
         let mut cols = [false; SIZE]; // vertical-pass lines to redo
         for &(r, c, _) in &m.tiles {
@@ -319,16 +342,7 @@ impl Analysis {
                 cols[rt + 1] = true;
             }
         }
-        let mut an = Analysis { lines: [self.lines[0].clone(), self.lines[1].clone()], first_move: false };
-        for i in 0..SIZE {
-            if rows[i] {
-                an.lines[0][i] = line_info(after, g, true, i, false);
-            }
-            if cols[i] {
-                an.lines[1][i] = line_info(after, g, false, i, false);
-            }
-        }
-        an
+        [rows, cols]
     }
 }
 
@@ -503,6 +517,11 @@ impl<F: FnMut(&MoveView)> Gen<'_, F> {
 
 /// Call `f` for every legal move of `rack` on the analysed board.
 pub fn for_each_move<F: FnMut(&MoveView)>(g: &Gaddag, an: &Analysis, rack: &Rack, f: F) {
+    for_each_move_in(g, an, rack, &[[true; SIZE]; 2], f)
+}
+
+/// `for_each_move`, restricted to the lines marked in `lines` ([rows, columns]).
+pub fn for_each_move_in<F: FnMut(&MoveView)>(g: &Gaddag, an: &Analysis, rack: &Rack, lines: &[[bool; SIZE]; 2], f: F) {
     let passes = if an.first_move { 1 } else { 2 }; // first move: vertical = transpose of horizontal
     let mut gen = Gen {
         g,
@@ -517,7 +536,7 @@ pub fn for_each_move<F: FnMut(&MoveView)>(g: &Gaddag, an: &Analysis, rack: &Rack
     };
     for o in 0..passes {
         for (line, info) in an.lines[o].iter().enumerate() {
-            if !info.any_anchor {
+            if !info.any_anchor || !lines[o][line] {
                 continue;
             }
             gen.info = info;
@@ -551,6 +570,55 @@ pub fn moves_from(g: &Gaddag, an: &Analysis, rack: &Rack) -> Vec<Move> {
 pub fn best_by<V: FnMut(&MoveView) -> f64>(g: &Gaddag, an: &Analysis, rack: &Rack, mut value: V) -> Option<(Move, f64)> {
     let mut best: Option<(Move, f64)> = None;
     for_each_move(g, an, rack, |m| {
+        let v = value(m);
+        if best.as_ref().is_none_or(|(_, b)| v > *b) {
+            best = Some((m.to_move(), v));
+        }
+    });
+    best
+}
+
+/// The best move by `value` on each line ([rows, columns]), for reuse across
+/// boards that differ from this one only in a few lines (see `changed_lines`).
+pub type LineBests = [[Option<(f64, Move)>; SIZE]; 2];
+
+pub fn line_bests<V: FnMut(&MoveView) -> f64>(g: &Gaddag, an: &Analysis, rack: &Rack, mut value: V) -> LineBests {
+    let mut out: LineBests = Default::default();
+    for_each_move(g, an, rack, |m| {
+        let v = value(m);
+        let slot = &mut out[!m.horizontal as usize][m.line];
+        if slot.as_ref().is_none_or(|(b, _)| v > *b) {
+            *slot = Some((v, m.to_move()));
+        }
+    });
+    out
+}
+
+/// The best move by `value` on a board that differs from the one `base` was
+/// computed on only in the `changed` lines: those are generated afresh on `an`,
+/// the rest come from `base`. Equal to `best_by` on `an` (up to ties).
+pub fn best_by_reusing<V: FnMut(&MoveView) -> f64>(
+    g: &Gaddag,
+    an: &Analysis,
+    rack: &Rack,
+    base: &LineBests,
+    changed: &[[bool; SIZE]; 2],
+    mut value: V,
+) -> Option<(Move, f64)> {
+    let mut best: Option<(Move, f64)> = None;
+    for o in 0..2 {
+        for line in 0..SIZE {
+            if changed[o][line] {
+                continue;
+            }
+            if let Some((v, m)) = &base[o][line] {
+                if best.as_ref().is_none_or(|(_, b)| *v > *b) {
+                    best = Some((m.clone(), *v));
+                }
+            }
+        }
+    }
+    for_each_move_in(g, an, rack, changed, |m| {
         let v = value(m);
         if best.as_ref().is_none_or(|(_, b)| v > *b) {
             best = Some((m.to_move(), v));
@@ -650,6 +718,58 @@ mod tests {
         assert_eq!(m.tiles.len(), 3);
         assert_eq!(m.score, 4); // (1+1+0)*2
     }
+
+    #[test]
+    fn reusing_line_bests_matches_full_search() {
+        // Dense AEIRST words (as above), so boards fill up and lines interact.
+        let alpha = ['A', 'E', 'I', 'R', 'S', 'T'];
+        let mut words = Vec::new();
+        for a in alpha {
+            for b in alpha {
+                words.push(format!("{a}{b}"));
+                for c in alpha {
+                    words.push(format!("{a}{b}{c}"));
+                }
+            }
+        }
+        let g = Gaddag::build(words.iter().map(|s| s.as_str()));
+        let mut rng = crate::rng::Rng::new(7);
+        let rack = |rng: &mut crate::rng::Rng| {
+            let mut s: String = (0..6).map(|_| alpha[rng.below(6)]).collect();
+            s.push(if rng.below(4) == 0 { '?' } else { alpha[rng.below(6)] });
+            Rack::parse(&s).unwrap()
+        };
+        let mut checked = 0;
+        for _game in 0..4 {
+            let mut board = Board::new();
+            let mut an0 = Analysis::new(&board, &g);
+            for _turn in 0..25 {
+                let mine = rack(&mut rng);
+                let moves = moves_from(&g, &an0, &mine);
+                if moves.is_empty() {
+                    break;
+                }
+                if !an0.is_first_move() {
+                    let opp = rack(&mut rng);
+                    let value = |m: &MoveView| m.score as f64 + 0.37 * m.leave.len() as f64;
+                    let base = line_bests(&g, &an0, &opp, value);
+                    for k in 0..6 {
+                        let m = &moves[rng.below(moves.len()).max(k.min(moves.len() - 1))];
+                        let b1 = board.with_move(m);
+                        let an1 = an0.after(&b1, &g, m);
+                        let full = best_by(&g, &an1, &opp, value).map(|x| x.1);
+                        let reused = best_by_reusing(&g, &an1, &opp, &base, &changed_lines(&b1, m), value).map(|x| x.1);
+                        assert_eq!(full, reused, "candidate {m}");
+                        checked += 1;
+                    }
+                }
+                let m = &moves[rng.below(moves.len())];
+                board.place(m);
+                an0 = an0.after(&board, &g, m);
+            }
+        }
+        assert!(checked > 200, "{checked}");
+    }
 }
 
 #[cfg(test)]
@@ -669,6 +789,8 @@ mod bench {
         let mut board = Board::new();
         let mut an = Analysis::new(&board, &g);
         let (mut t_new, mut t_after, mut t_gen7, mut t_gen3, mut n) = (0.0, 0.0, 0.0, 0.0, 0);
+        let (mut t_count, mut t_leave, mut moves7) = (0.0, 0.0, 0usize);
+        let leaves = crate::leave::LeaveModel::default();
         let mut rack = Rack::default();
         for _ in 0..30 {
             while rack.len() < 7 && !bag.is_empty() {
@@ -677,6 +799,14 @@ mod bench {
             let t = Instant::now();
             let best = best_by(&g, &an, &rack, |m| m.score as f64);
             t_gen7 += t.elapsed().as_secs_f64();
+            let t = Instant::now();
+            let mut k = 0usize;
+            for_each_move(&g, &an, &rack, |_| k += 1);
+            t_count += t.elapsed().as_secs_f64();
+            moves7 += k;
+            let t = Instant::now();
+            let _ = best_value(&g, &an, &rack, |m| m.score as f64 + leaves.value(m.leave));
+            t_leave += t.elapsed().as_secs_f64();
             let tiles = rack.tiles();
             let small = Rack::from_tiles(&tiles[..tiles.len().min(3)]);
             let t = Instant::now();
@@ -698,6 +828,12 @@ mod bench {
         println!(
             "per move over {n} moves: Analysis::new {:.0} us, Analysis::after {:.0} us, movegen 7 tiles {:.0} us, movegen 3 tiles {:.0} us",
             us(t_new), us(t_after), us(t_gen7), us(t_gen3)
+        );
+        println!(
+            "7 tiles: {} moves on average; enumerate only {:.0} us, best score+leave {:.0} us",
+            moves7 / n.max(1),
+            us(t_count),
+            us(t_leave)
         );
     }
 }
