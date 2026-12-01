@@ -6,6 +6,7 @@
 //! scrabble-bot <words.txt> moves        --board board.txt --rack AEINRST?
 //! scrabble-bot <words.txt> selfplay     [--games 10] [--a sim2] [--b greedy] [--verbose]
 //! scrabble-bot <words.txt> train-leaves [--games 2000] [--rounds 3] [--out leaves.txt]
+//! scrabble-bot <words.txt> tune         --a sim2 --params w_opp:0.2,w_tail:0.15 [--iters 300]
 //! ```
 
 mod board;
@@ -18,6 +19,7 @@ mod rng;
 mod strategy;
 mod tiles;
 mod train;
+mod tune;
 mod winprob;
 
 use board::{Board, Move};
@@ -39,6 +41,7 @@ commands:
   selfplay                bot --a vs bot --b, alternating who starts
   train-leaves            learn leave values from self-play, write them to --out
   train-winprob           fit the win-probability model from self-play, write it to --out
+  tune                    SPSA-tune parameters of bot --a by self-play (see --params)
 
 position:
   --rack STR              your rack, '?' = blank
@@ -82,15 +85,22 @@ self-play / training:
   --a SPEC, --b SPEC      TYPE[+MOD...]: TYPE = greedy | static | sim1 | sim2,
                           MOD = noend | nopeg | noinfer | noexch | win | norace |
                           s<N> (max samples, e.g. s64) | wopp<X> | wtail<X> | wnext<X> |
-                          winbag<N> | wintol<X>
+                          winbag<N> | wintol<X> | tau<X> | tailfrac<X> | racez<X>
                           (defaults sim2 vs greedy)
   --parallel N            games played at once (default: all cores; cores are shared out)
   --sprt ELO0,ELO1        stop early once a sequential probability ratio test decides
                           whether a is ELO1 (not ELO0) stronger; --games is the cap (default 2000)
+  --sprt-points M0,M1     the same test on the average points margin per game instead of
+                          wins (decides about 6x sooner for changes meant to score more;
+                          not for win mode, which gives up points to win more often)
   --sprt-alpha X          SPRT error rates alpha = beta (default 0.05)
   --leaves-b FILE         leave model for bot b (bot a uses --leaves)
   --start N               selfplay: begin at game N of --games (resume an interrupted run)
   --verbose               print every move
+  --params SPEC           tune: name[:start]:c,... where c is the perturbation size; names:
+                          w_opp w_tail w_next tau tail_frac race_z win_tol win_bag
+  --iters N               tune: iterations, 2 games each (default 200)
+  --lr X                  tune: learning rate (default 0.1)
   --rounds N              train-leaves rounds (default 3)
   --lambda X              train-leaves ridge strength towards the prior (default 200)
   --out FILE              train-leaves output (default leaves.txt)
@@ -159,6 +169,7 @@ fn main() {
     if args.flag("--no-peg") { cfg.peg_ms = 0; }
     let parallel: usize = args.value("--parallel").unwrap_or(cfg.threads);
     let sprt: Option<String> = args.value("--sprt");
+    let sprt_points: Option<String> = args.value("--sprt-points");
     let sprt_alpha: f64 = args.value("--sprt-alpha").unwrap_or(0.05);
     if cfg.plies > 2 {
         die("--plies must be 0, 1 or 2");
@@ -212,6 +223,9 @@ fn main() {
     let lambda: f64 = args.value("--lambda").unwrap_or(200.0);
     let out: String = args.value("--out").unwrap_or_else(|| "leaves.txt".into());
     let verbose = args.flag("--verbose");
+    let params_arg: Option<String> = args.value("--params");
+    let iters: usize = args.value("--iters").unwrap_or(200);
+    let lr: f64 = args.value("--lr").unwrap_or(0.1);
 
     let words_path = args.rest.remove(0);
     let command = args.rest.remove(0);
@@ -264,15 +278,38 @@ fn main() {
             let inner = Config { threads: (cfg.threads / parallel).max(1), ..cfg.clone() };
             let a = player(&a_type, &inner);
             let b = player(&b_type, &inner);
-            let sprt = sprt.map(|s| {
+            if sprt.is_some() && sprt_points.is_some() {
+                die("use --sprt or --sprt-points, not both");
+            }
+            let points = sprt_points.is_some();
+            let sprt = sprt.or(sprt_points).map(|s| {
                 let v: Vec<f64> = s.split(',').filter_map(|x| x.trim().parse().ok()).collect();
                 match v.as_slice() {
-                    [e0, e1] if e1 > e0 => Sprt { elo0: *e0, elo1: *e1, alpha: sprt_alpha, beta: sprt_alpha },
-                    _ => die("--sprt needs ELO0,ELO1 with ELO1 > ELO0, e.g. --sprt 0,20"),
+                    [e0, e1] if e1 > e0 => Sprt { elo0: *e0, elo1: *e1, alpha: sprt_alpha, beta: sprt_alpha, points },
+                    _ => die("--sprt/--sprt-points need H0,H1 with H1 > H0, e.g. --sprt 0,20 or --sprt-points 0,4"),
                 }
             });
             let games = games.unwrap_or(if sprt.is_some() { 2000 } else { 10 });
             selfplay(&g, [&leaves, &leaves_b], &win, [&a, &b], start.max(1) - 1, games, cfg.seed, verbose, parallel, sprt);
+        }
+        "tune" => {
+            let parallel = parallel.max(1);
+            let inner = Config { threads: (cfg.threads / parallel).max(1), ..cfg.clone() };
+            let base = match player(&a_type, &inner) {
+                Player::Bot(c) => c,
+                Player::Greedy => die("tune needs a bot with parameters, e.g. --a sim2"),
+            };
+            let spec = params_arg.unwrap_or_else(|| die("tune needs --params, e.g. --params w_opp:0.2,w_tail:0.15"));
+            let params = tune::parse_params(&spec, &base).unwrap_or_else(|e| die(&e));
+            let tuned = tune::spsa(&g, &leaves, &win, &base, params, iters, lr, parallel, cfg.seed);
+            println!(
+                "\ntuned (mean of the second half): {}",
+                tuned.iter().map(|p| format!("{} {:.3}", p.name, p.value)).collect::<Vec<_>>().join(", ")
+            );
+            println!(
+                "verify with: selfplay --a {a_type}{} --b {a_type} --sprt-points 0,3",
+                tuned.iter().map(|p| format!("+{}{}", p.name.replace('_', ""), (p.value * 1000.0).round() / 1000.0)).collect::<String>()
+            );
         }
         "train-winprob" => {
             let model = train::train_winprob(&g, &leaves, games.unwrap_or(4000), &cfg);
@@ -313,9 +350,12 @@ fn player(spec: &str, cfg: &Config) -> Player {
             m if m.starts_with("wopp") && m[4..].parse::<f64>().is_ok() => c.w_opp = m[4..].parse().unwrap(),
             m if m.starts_with("wtail") && m[5..].parse::<f64>().is_ok() => c.w_tail = m[5..].parse().unwrap(),
             m if m.starts_with("wnext") && m[5..].parse::<f64>().is_ok() => c.w_next = m[5..].parse().unwrap(),
+            m if m.starts_with("tailfrac") && m[8..].parse::<f64>().is_ok() => c.tail_frac = m[8..].parse().unwrap(),
+            m if m.starts_with("tau") && m[3..].parse::<f64>().is_ok() => c.infer_tau = m[3..].parse().unwrap(),
+            m if m.starts_with("racez") && m[5..].parse::<f64>().is_ok() => c.race_z = m[5..].parse().unwrap(),
             m if m.starts_with('s') && m[1..].parse::<usize>().is_ok() => c.samples = m[1..].parse().unwrap(),
             "norace" => c.race = false,
-            _ => die(&format!("unknown player modifier {m} (noend|nopeg|noinfer|noexch|win|norace|s<N>|wopp<X>|wtail<X>|wnext<X>|winbag<N>|wintol<X>)")),
+            _ => die(&format!("unknown player modifier {m} (noend|nopeg|noinfer|noexch|win|norace|s<N>|wopp<X>|wtail<X>|wnext<X>|winbag<N>|wintol<X>|tau<X>|tailfrac<X>|racez<X>)")),
         }
     }
     Player::Bot(c)
@@ -470,6 +510,8 @@ struct Sprt {
     elo1: f64,
     alpha: f64,
     beta: f64,
+    /// Test the average points margin per game (elo0/elo1 are then in points).
+    points: bool,
 }
 
 fn elo_to_score(elo: f64) -> f64 {
@@ -486,8 +528,9 @@ impl Sprt {
         ((self.beta / (1.0 - self.alpha)).ln(), ((1.0 - self.beta) / self.alpha).ln())
     }
 
-    /// Log-likelihood ratio from per-pair scores in [0, 1] (normal approximation
-    /// of the pentanomial model, as used by fishtest).
+    /// Log-likelihood ratio from per-pair results: scores in [0, 1] (normal
+    /// approximation of the pentanomial model, as used by fishtest), or with
+    /// `points`, the pair's average margin (a normal model with estimated variance).
     fn llr(&self, pairs: &[f64]) -> f64 {
         let n = pairs.len() as f64;
         if pairs.len() < 2 {
@@ -498,7 +541,7 @@ impl Sprt {
         if var <= 0.0 {
             return 0.0;
         }
-        let (s0, s1) = (elo_to_score(self.elo0), elo_to_score(self.elo1));
+        let (s0, s1) = if self.points { (self.elo0, self.elo1) } else { (elo_to_score(self.elo0), elo_to_score(self.elo1)) };
         n * (s1 - s0) * (2.0 * mean - s0 - s1) / (2.0 * var)
     }
 }
@@ -530,14 +573,16 @@ fn selfplay(
     let t = Instant::now();
     if let Some(s) = &sprt {
         let (lo, hi) = s.bounds();
-        println!("SPRT: H0 elo {} vs H1 elo {} (alpha=beta={}), stop when LLR <= {lo:.2} or >= {hi:.2}", s.elo0, s.elo1, s.alpha);
+        let unit = if s.points { "points/game" } else { "elo" };
+        println!("SPRT: H0 {} vs H1 {} {unit} (alpha=beta={}), stop when LLR <= {lo:.2} or >= {hi:.2}", s.elo0, s.elo1, s.alpha);
     }
 
     let (mut wins, mut losses, mut ties) = (0, 0, 0);
     let mut margins: Vec<f64> = Vec::new();
     let (mut a_total, mut b_total) = (0i64, 0i64);
-    let mut half: HashMap<usize, f64> = HashMap::new();
+    let mut half: HashMap<usize, (f64, f64)> = HashMap::new();
     let mut pairs: Vec<f64> = Vec::new();
+    let mut pair_margins: Vec<f64> = Vec::new();
     let mut verdict: Option<String> = None;
     let mut a_logs: Vec<game::DecisionLog> = Vec::new();
 
@@ -584,20 +629,25 @@ fn selfplay(
                 std::cmp::Ordering::Equal => { ties += 1; 0.5 }
             };
             let mut line = format!("game {:>4}: {na} {a:>4}  {nb} {b:>4}  ({:+})  {turns} turns", i + 1, a - b);
+            let margin = (a - b) as f64;
             match half.remove(&(i / 2)) {
-                Some(other) => pairs.push((score + other) / 2.0),
+                Some((other, other_margin)) => {
+                    pairs.push((score + other) / 2.0);
+                    pair_margins.push((margin + other_margin) / 2.0);
+                }
                 None => {
-                    half.insert(i / 2, score);
+                    half.insert(i / 2, (score, margin));
                 }
             }
             if let Some(s) = &sprt {
-                let llr = s.llr(&pairs);
+                let llr = s.llr(if s.points { &pair_margins } else { &pairs });
                 let (lo, hi) = s.bounds();
                 line += &format!("   LLR {llr:+.2} [{lo:.2}, {hi:.2}]");
+                let unit = if s.points { "points per game" } else { "Elo" };
                 if llr >= hi {
-                    verdict = Some(format!("H1 accepted: {na} is at least ~{} Elo stronger than {nb}", s.elo1));
+                    verdict = Some(format!("H1 accepted: {na} is at least ~{} {unit} stronger than {nb}", s.elo1));
                 } else if llr <= lo {
-                    verdict = Some(format!("H0 accepted: {na} is not ~{} Elo stronger than {nb}", s.elo1));
+                    verdict = Some(format!("H0 accepted: {na} is not ~{} {unit} stronger than {nb}", s.elo1));
                 }
                 if verdict.is_some() {
                     stop.store(true, Ordering::Relaxed);
@@ -629,6 +679,12 @@ fn selfplay(
             score_to_elo(pm - 1.96 * pse),
             score_to_elo(pm + 1.96 * pse)
         );
+    }
+    if pair_margins.len() >= 2 {
+        let np = pair_margins.len() as f64;
+        let m = pair_margins.iter().sum::<f64>() / np;
+        let se = (pair_margins.iter().map(|x| (x - m).powi(2)).sum::<f64>() / (np - 1.0)).sqrt() / np.sqrt();
+        println!("paired margin {m:+.1} points/game (95% CI {:+.1} to {:+.1})", m - 1.96 * se, m + 1.96 * se);
     }
     print_disagreements(&na, &a_logs);
     match (sprt, verdict) {
