@@ -1,6 +1,6 @@
 # scrabble-bot
 
-A Rust rewrite of the Python prototype in `prototype/scrabble_movegen.py`. It uses the same GADDAG move generator and adds rack-leave valuation, opponent-rack inference, 2-ply simulation and exchanges. It has no dependencies.
+A Rust rewrite of the Python prototype in `prototype/scrabble_movegen.py`. It uses the same GADDAG move generator and adds rack-leave valuation, opponent-rack inference, 2-ply simulation, exchanges, an endgame solver, a pre-endgame solver and a statistical testing harness. It has no dependencies.
 
 ```bash
 cargo build --release
@@ -9,6 +9,7 @@ $B words.txt demo --rack RETAINS
 $B words.txt analyze --board examples/midgame.txt --rack UUVIIWO --opp-last "8D JOKE(R)S"
 $B words.txt moves --board examples/midgame.txt --rack AEDLOT?
 $B words.txt selfplay --games 40 --a sim2 --b greedy [--verbose] [--start N  # resume at game N]
+$B words.txt selfplay --a static --b static+noend+nopeg --sprt 0,15   # test a change until it is decided
 $B words.txt train-leaves --games 3000 --rounds 3 --out leaves/mywords.txt
 $B words.txt analyze ... --leaves leaves/mywords.txt
 ```
@@ -34,7 +35,27 @@ $B words.txt analyze ... --leaves leaves/mywords.txt
 
    `--mode lexi` applies these strictly in order instead of weighting them. It keeps actions within 3 points of the best on priority 1, then those within 2 of the lowest `opp avg`, then picks the smallest tail. `--plies 0` uses static equity only and `--plies 1` stops after the opponent's reply.
 
-There are also special rules for the end of the game. Going out with the bag empty earns 2× the opponent's rack. Tiles left on your rack once the bag is empty count as minus their face value.
+The last few turns are handled differently: see the next section.
+
+## End of the game
+
+**Endgame solver (`src/endgame.rs`).** Once the bag is empty both racks are known, so the game has perfect information and chess-engine search applies:
+- negamax with alpha-beta pruning, where a node's value is the final spread from that position;
+- iterative deepening (depth 1, 2, 3, …) until `--endgame-ms` (default 2000) runs out;
+- a transposition table keyed by a Zobrist hash of board + both racks + side to move + pass state, storing value, bound type and best move;
+- move ordering: the table's best move, then moves that go out, then by score;
+- at the depth limit, both sides play out greedily to the end of the game. Lines that never reach the depth limit are exact, and once every root line is exact the endgame is **solved** and the search stops.
+
+Passing is a legal move. Going out earns 2× the opponent's rack, and two passes in a row end the game with each side losing its own rack. A unit test checks the search against plain brute-force minimax.
+
+**Pre-endgame solver (`src/preendgame.rs`).** With 1–6 tiles in the bag, the unseen pool splits into (opponent rack, bag) in only a few hundred distinct ways. The solver enumerates **every split**, weighted by how many tile combinations produce it, instead of sampling 64 racks. For each candidate (the top 10 by equity, the top 3 by score, and passing) and each split:
+1. you play and draw, with every distinct draw enumerated when you draw fewer tiles than the bag holds;
+2. if that empties the bag, the endgame solver values the rest of the game;
+3. otherwise the opponent replies with their best score + leave play, and if that empties the bag the endgame solver takes over.
+
+A candidate's value is its expected final spread over all splits. Above `peg_max_splits` (300) distinct splits it samples them. The `--peg-ms` budget (default 3000) is shared out so every evaluation at least finishes its greedy playout and searches deeper with any time left.
+
+In `analyze`, both solvers report equity as the final spread from now. In the endgame, `<=` marks lines that alpha-beta only proved can't be better.
 
 ## Leave values (`src/leave.rs`, `src/train.rs`)
 
@@ -44,9 +65,18 @@ The leave model is linear in four kinds of feature: holding a given tile, each d
 
 ## Verification
 
-- `cargo test` runs 10 unit tests: GADDAG membership and cross-sets, scoring, blanks, hooks, hypergeometric odds, rack sampling, exchange enumeration, and leave features and save/load.
+- `cargo test` runs 12 unit tests: GADDAG membership and cross-sets, scoring, blanks, hooks, hypergeometric odds, rack sampling, exchange enumeration, leave features and save/load, pre-endgame split weights, and the endgame search against brute-force minimax.
 - The move generator was cross-checked against the Python prototype across 102 positions. Every move, coordinate and score was identical.
 - ENABLE (173k words) builds a 6.4 MB GADDAG in about 1 s. A full 2-ply decision takes about 0.6 s on 4 cores.
+
+## Testing changes (`selfplay`)
+
+Modelled on Stockfish's fishtest:
+- **Paired games:** games 2k and 2k+1 use the same tile sequence with the seats swapped, which cancels most of the draw luck.
+- **Parallel games:** `--parallel N` (default: all cores) plays N games at once and splits the cores between them.
+- **SPRT:** `--sprt ELO0,ELO1` keeps playing until a sequential probability ratio test accepts "a is ELO1 stronger" (H1) or "a is not" (H0), with 5% error rates (`--sprt-alpha`). `--games` is the cap. The test uses the normal approximation of the pentanomial model over pair scores. The summary also prints an Elo estimate with a 95% confidence interval.
+- **Bot specs:** `TYPE[+MOD...]`, where TYPE is `greedy`, `static`, `sim1` or `sim2`, and the modifiers `noend`, `nopeg`, `noinfer` and `noexch` turn individual features off. That makes A/B tests one-liners, e.g. `--a sim2 --b sim2+noinfer`.
+- **Resuming:** `--start N` resumes an interrupted run on the same seeds. With time-limited endgame search, a resumed game can differ slightly, because search depth depends on machine load.
 
 ## Self-play results (ENABLE)
 

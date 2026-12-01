@@ -29,6 +29,9 @@
 //!    `Mode::Lexicographic` instead applies the priorities strictly, with tolerances.
 
 use crate::board::{best_by, best_value, generate_moves, Analysis, Board, Move};
+use crate::endgame;
+use crate::preendgame;
+use std::time::{Duration, Instant};
 use crate::gaddag::Gaddag;
 use crate::leave::LeaveModel;
 use crate::rng::Rng;
@@ -47,13 +50,14 @@ pub enum Action {
     Play(Move),
     /// Tiles returned to the bag.
     Exchange(Rack),
+    Pass,
 }
 
 impl Action {
     pub fn score(&self) -> i32 {
         match self {
             Action::Play(m) => m.score,
-            Action::Exchange(_) => 0,
+            _ => 0,
         }
     }
 
@@ -62,6 +66,7 @@ impl Action {
         match self {
             Action::Play(m) => m.used(),
             Action::Exchange(r) => *r,
+            Action::Pass => Rack::default(),
         }
     }
 
@@ -69,6 +74,7 @@ impl Action {
         match self {
             Action::Play(m) => m.coord(),
             Action::Exchange(_) => "xch".into(),
+            Action::Pass => "pass".into(),
         }
     }
 
@@ -76,6 +82,7 @@ impl Action {
         match self {
             Action::Play(m) => m.word_string(),
             Action::Exchange(r) => format!("-{r}"),
+            Action::Pass => String::new(),
         }
     }
 }
@@ -121,6 +128,14 @@ pub struct Config {
     pub infer_tau: f64,
     /// Proposals per final sample when inferring.
     pub infer_proposals: usize,
+    /// Endgame search time per decision when the bag is empty (0 = off).
+    pub endgame_ms: u64,
+    /// Pre-endgame time per decision with 1-6 tiles in the bag (0 = off).
+    pub peg_ms: u64,
+    /// Plays evaluated by the pre-endgame solver (plus passing).
+    pub peg_candidates: usize,
+    /// Above this many distinct (rack, bag) splits, sample them instead.
+    pub peg_max_splits: usize,
     pub mode: Mode,
     pub threads: usize,
     pub seed: u64,
@@ -141,6 +156,10 @@ impl Default for Config {
             infer: true,
             infer_tau: 10.0,
             infer_proposals: 4,
+            endgame_ms: 2000,
+            peg_ms: 3000,
+            peg_candidates: 10,
+            peg_max_splits: 300,
             mode: Mode::Weighted,
             threads: std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1),
             seed: 0x5C2A_BB1E,
@@ -167,6 +186,8 @@ pub struct Evaluation {
     /// Priority 1: score + (leave, or my expected next turn) + going-out bonus.
     pub my_points: f64,
     pub equity: f64,
+    /// Endgame search only proved the value is at most `equity`.
+    pub upper_bound: bool,
 }
 
 pub struct Decision {
@@ -178,6 +199,8 @@ pub struct Decision {
     pub exact_opponent_rack: bool,
     /// Effective sample size of the inference weights, when inference ran.
     pub inference_ess: Option<f64>,
+    /// How the decision was made, for display.
+    pub phase: String,
 }
 
 /// The opponent's last play and the board it was made on.
@@ -410,7 +433,7 @@ pub fn decide(
         let leave = my_rack.minus(&action.used());
         let drawn = match &action {
             Action::Play(_) => (RACK_SIZE - leave.len()).min(bag),
-            Action::Exchange(_) => 0,
+            _ => 0,
         };
         let out_bonus = if bag == 0 && leave.is_empty() { 2 * pool.value() } else { 0 };
         let leave_value = leaves.term(&leave, bag - drawn);
@@ -427,6 +450,7 @@ pub fn decide(
             out_bonus,
             my_points: static_equity,
             equity: static_equity,
+            upper_bound: false,
         }
     };
     let mut plays: Vec<Evaluation> = moves.into_iter().map(|m| static_eval(Action::Play(m))).collect();
@@ -445,6 +469,52 @@ pub fn decide(
         cands.extend(xs.into_iter().take(2));
     }
 
+    // ---- endgame: bag empty, both racks known -> search
+    if bag == 0 && cfg.endgame_ms > 0 {
+        let deadline = Instant::now() + Duration::from_millis(cfg.endgame_ms);
+        let sol = endgame::solve(g, board, [*my_rack, pool], 0, 0, deadline, 1, 40);
+        let evaluations = sol
+            .lines
+            .iter()
+            .map(|l| {
+                let mut e = static_eval(l.mv.clone().map_or(Action::Pass, Action::Play));
+                e.my_points = l.value as f64;
+                e.equity = l.value as f64;
+                e.upper_bound = l.upper_bound;
+                e
+            })
+            .collect();
+        let how = if sol.solved { "solved".to_string() } else { format!("searched to depth {}", sol.depth) };
+        return Decision {
+            evaluations,
+            total_moves,
+            opp_racks: vec![pool],
+            exact_opponent_rack: true,
+            inference_ess: None,
+            phase: format!("endgame {how}, {} nodes; equity = final spread from here", sol.nodes),
+        };
+    }
+
+    // ---- pre-endgame: 1-6 tiles in the bag -> enumerate every split
+    if (1..RACK_SIZE).contains(&bag) && cfg.peg_ms > 0 && !plays.is_empty() {
+        let n = cfg.peg_candidates.max(1);
+        let mut pc: Vec<Evaluation> = plays.iter().take(n).cloned().collect();
+        let mut by_score: Vec<&Evaluation> = plays.iter().skip(n).collect();
+        by_score.sort_by_key(|e| -e.action.score());
+        pc.extend(by_score.into_iter().take(3).cloned());
+        pc.push(static_eval(Action::Pass));
+        let splits = preendgame::evaluate(g, leaves, board, &pool, &mut pc, cfg);
+        pc.sort_by(|a, b| b.equity.total_cmp(&a.equity));
+        return Decision {
+            evaluations: pc,
+            total_moves,
+            opp_racks: Vec::new(),
+            exact_opponent_rack: false,
+            inference_ess: None,
+            phase: format!("pre-endgame over {splits} rack/bag splits; equity = expected final spread from here"),
+        };
+    }
+
     if cfg.plies == 0 || cands.is_empty() {
         cands.sort_by(by_static);
         return Decision {
@@ -453,6 +523,7 @@ pub fn decide(
             opp_racks: Vec::new(),
             exact_opponent_rack: bag == 0,
             inference_ess: None,
+            phase: "static evaluation".into(),
         };
     }
 
@@ -476,6 +547,7 @@ pub fn decide(
         opp_racks: ctx.opp_racks,
         exact_opponent_rack: bag == 0,
         inference_ess,
+        phase: format!("{}-ply simulation", cfg.plies),
     }
 }
 
@@ -486,16 +558,17 @@ fn simulate(ctx: &Ctx, mut e: Evaluation) -> Evaluation {
     }
     let board1 = match &e.action {
         Action::Play(m) => ctx.board.with_move(m),
-        Action::Exchange(_) => ctx.board.clone(),
+        _ => ctx.board.clone(),
     };
     let an1 = Analysis::new(&board1, g);
     let my_draw = match &e.action {
         Action::Play(_) => (RACK_SIZE - e.leave.len()).min(ctx.bag),
         Action::Exchange(r) => r.len(),
+        Action::Pass => 0,
     };
     let bag1 = match &e.action {
         Action::Play(_) => ctx.bag - my_draw,
-        Action::Exchange(_) => ctx.bag,
+        _ => ctx.bag,
     };
     let my_stuck = e.leave.value(); // points I lose if the opponent goes out
 

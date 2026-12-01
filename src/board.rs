@@ -70,6 +70,13 @@ impl Board {
         }
     }
 
+    /// Undo `place`.
+    pub fn unplace(&mut self, m: &Move) {
+        for &(r, c, _) in &m.tiles {
+            self.grid[r][c] = EMPTY;
+        }
+    }
+
     pub fn with_move(&self, m: &Move) -> Board {
         let mut b = self.clone();
         b.place(m);

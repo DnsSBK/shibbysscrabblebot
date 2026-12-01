@@ -17,11 +17,17 @@ pub enum Player {
 
 impl Player {
     pub fn name(&self) -> String {
-        match self {
-            Player::Greedy => "greedy".into(),
-            Player::Bot(c) if c.plies == 0 => "static".into(),
-            Player::Bot(c) => format!("sim{}", c.plies),
+        let c = match self {
+            Player::Greedy => return "greedy".into(),
+            Player::Bot(c) => c,
+        };
+        let mut n = if c.plies == 0 { "static".to_string() } else { format!("sim{}", c.plies) };
+        for (off, tag) in [(c.endgame_ms == 0, "+noend"), (c.peg_ms == 0, "+nopeg"), (!c.infer, "+noinfer"), (!c.exchanges, "+noexch")] {
+            if off {
+                n += tag;
+            }
         }
+        n
     }
 
     /// Only uses what a real player can see: the board, its rack and the opponent's last play.
@@ -95,7 +101,7 @@ pub fn play_game(g: &Gaddag, leaves: [&LeaveModel; 2], players: [&Player; 2], se
                 racks[p] = racks[p].minus(r);
                 scoreless += 1;
             }
-            None => scoreless += 1,
+            None | Some(Action::Pass) => scoreless += 1,
         }
         let leave = racks[p];
         refill(&mut racks[p], &mut bag);
@@ -105,7 +111,10 @@ pub fn play_game(g: &Gaddag, leaves: [&LeaveModel; 2], players: [&Player; 2], se
         }
         history.push(Turn { player: p, score: action.as_ref().map_or(0, |a| a.score()), leave, bag_after: bag.len() });
         if verbose {
-            let what = action.as_ref().map_or("pass".to_string(), |a| a.to_string());
+            let what = match &action {
+                None | Some(Action::Pass) => "pass".to_string(),
+                Some(a) => a.to_string(),
+            };
             println!("P{} {:<7} {:<8} {}   [{}-{}]", p + 1, players[p].name(), before, what, scores[0], scores[1]);
         }
         if racks[p].is_empty() {
@@ -117,7 +126,9 @@ pub fn play_game(g: &Gaddag, leaves: [&LeaveModel; 2], players: [&Player; 2], se
             }
             break;
         }
-        if scoreless >= 6 {
+        // Six scoreless turns end the game; with the bag empty nothing changes
+        // between passes, so two in a row is equivalent (and what the solver assumes).
+        if scoreless >= 6 || (bag.is_empty() && scoreless >= 2) {
             for i in 0..2 {
                 scores[i] -= racks[i].value();
             }
