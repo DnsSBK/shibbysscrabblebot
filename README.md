@@ -10,9 +10,12 @@ $B words.txt analyze --board examples/midgame.txt --rack UUVIIWO --opp-last "8D 
 $B words.txt moves --board examples/midgame.txt --rack AEDLOT?
 $B words.txt selfplay --games 40 --a sim2 --b greedy [--verbose] [--start N  # resume at game N]
 $B words.txt selfplay --a static --b static+noend+nopeg --sprt 0,15   # test a change until it is decided
+$B words.txt selfplay --a sim2+wopp0.7 --b sim2 --sprt-points 0,3     # same, on points per game (faster)
+$B words.txt tune --a sim2 --params w_opp:0.2,w_tail:0.15,tau:3 --iters 200   # SPSA parameter tuning
+$B words.txt train-superleaves --leaves leaves/enable.txt --games 100000 --out leaves/super.txt
 $B words.txt train-leaves --games 3000 --rounds 3 --out leaves/mywords.txt
 $B words.txt train-winprob --games 4000 --leaves leaves/mywords.txt --out winprob/mywords.txt
-$B words.txt analyze --board examples/midgame.txt --rack EIQRSTU --spread -40 --mode win
+$B words.txt analyze --board examples/midgame.txt --rack EIQRSTU --spread -40
 $B words.txt analyze ... --leaves leaves/mywords.txt
 ```
 
@@ -37,7 +40,7 @@ $B words.txt analyze ... --leaves leaves/mywords.txt
    | 2 — opponent's score | their expected reply (`opp avg`) | `--w-opp` 0.5 |
    | 3 — their big plays | mean of their worst 10% of replies above their average (`opp tail`); `P(big)` = chance of 50+ | `--w-tail` 0.25 |
 
-   `--mode win` ranks by **win probability** instead (see below), and `--mode lexi` applies the priorities strictly in order instead of weighting them. It keeps actions within 3 points of the best on priority 1, then those within 2 of the lowest `opp avg`, then picks the smallest tail. `--plies 0` uses static equity only and `--plies 1` stops after the opponent's reply.
+   With 20 or fewer tiles in the bag the bot ranks by **win probability** instead (the default `--mode win`, see below). `--mode weighted` uses this table all game, and `--mode lexi` applies the priorities strictly in order instead of weighting them. It keeps actions within 3 points of the best on priority 1, then those within 2 of the lowest `opp avg`, then picks the smallest tail. `--plies 0` uses static equity only and `--plies 1` stops after the opponent's reply.
 
 The last few turns are handled differently: see the next section.
 
@@ -57,11 +60,11 @@ Pass the current score difference with `--spread` (self-play does it automatical
 - **Pre-endgame:** the share of (rack, bag) splits in which you finish ahead.
 - **Endgame:** the solved outcome, which is exact.
 
-`--mode win` (bot modifier `+win`) ranks by win%, with two guards added after the first test lost points:
+`--mode win` is the default (bot modifier `+weighted` turns it off). It ranks by win%, with guards added after the first test lost points:
 - **Only late:** win% is used once the bag holds `--win-bag` (20) tiles or fewer. Earlier, every option's win% is within sampling noise of the others, so ranking and racing use equity.
 - **Noise counts as a tie:** an option behind the win% leader by less than `--win-tol` (1 percentage point) or less than `--win-tie-z` (1) standard errors of the paired difference is tied with it, and equity picks among the tied options. Before this, win mode gave up about 11.5 points per move in late blowouts for about 0.5% win (the self-play log of moves where win mode and weighted mode disagree showed this), while in close pre-endgames it traded 6–9 points for 3–5% win, as intended.
 
-With those two guards, the late-blowout giveaways fell from 66% to 27.5% of moves. The rest came from racing: in a blowout every option is near 99.9% to win with a tiny standard error, so racing dropped the highest-equity move over a 0.3% gap before the tie rule saw it. In win mode, racing now drops a candidate only when it is clearly more than `win_tol` behind.
+With those two guards, the late-blowout giveaways fell from 66% to 27.5% of moves. The rest came from racing: in a blowout every option is near 99.9% to win with a tiny standard error, so racing dropped the highest-equity move over a 0.3% gap before the tie rule saw it. In win mode, racing now drops a candidate only when it is clearly more than `win_tol` behind. With that, late-blowout giveaways fell to 4.5% of moves (4.4 points each), and win mode passed its SPRT: **+22 Elo (95% CI +6 to +38)**.
 
 Changing how much the opponent's reply counts (`wopp1+wtail0`) made no measurable difference (see the results), so it was not the cause.
 
@@ -87,13 +90,15 @@ In `analyze`, both solvers report equity as the final spread from now. In the en
 
 ## Leave values (`src/leave.rs`, `src/train.rs`)
 
-The leave model is linear in four kinds of feature: holding a given tile, each duplicate copy, the vowel/consonant balance, and a Q without a U. `LeaveModel::default()` is a hand-tuned heuristic.
+The base leave model is linear in four kinds of feature: holding a given tile, each duplicate copy, the vowel/consonant balance, and a Q without a U. `LeaveModel::default()` is a hand-tuned heuristic.
 
 `train-leaves` fits the same features from self-play. Each leave's training target is the next score plus the value of the following leave (TD(0)). The fit uses ridge regression pulled toward the current model and runs for several rounds. `leaves/enable.txt` was trained on ENABLE with 3 × 3,000 games, about 1 minute. Retrain for CSW or NWL with your own word list.
 
+**Superleaves.** A linear model can't see tiles that work together (ERS, ING, AEINST, ?S), and the trained linear values were no better than the heuristic. As in Quackle and Macondo, a leave file can also hold one learned value per leave (`leave ERS 9.31` lines). `train-superleaves` learns them from static self-play with the same TD(0) targets: each leave's value is the linear prior plus its mean residual, shrunk towards the prior as if the prior were `--shrink` (30) extra samples. Leaves seen fewer than `--min-count` (3) times are left out and use the linear value.
+
 ## Verification
 
-- `cargo test` runs 16 unit tests, including win mode's tie rule: GADDAG membership and cross-sets, scoring, blanks, hooks, hypergeometric odds, rack sampling, exchange enumeration, leave features and save/load, pre-endgame split weights, the endgame search against brute-force minimax, incremental analysis against full analysis over 5 dense random games, and the win model's shape and parameter recovery.
+- `cargo test` runs 18 unit tests, including win mode's tie rule, superleave lookup and save/load, and SPSA parameter parsing: GADDAG membership and cross-sets, scoring, blanks, hooks, hypergeometric odds, rack sampling, exchange enumeration, leave features and save/load, pre-endgame split weights, the endgame search against brute-force minimax, incremental analysis against full analysis over 5 dense random games, and the win model's shape and parameter recovery.
 - **Incremental analysis.** `Analysis::after` recomputes only the rows and columns a move can change (its own lines, and the lines through the empty squares at both ends of the runs it joins). On a real ENABLE game it took 13 µs per move against 51 µs for a full recompute, with identical results. Move generation dominates the midgame, though (586 µs for a 7-tile rack), so the simulation gets only about 5% faster. The endgame search, with small racks (31 µs for 3 tiles), gains much more. Run the benchmark with `WORDS=words.txt cargo test --release bench_ -- --ignored --nocapture`.
 - The move generator was cross-checked against the Python prototype across 102 positions. Every move, coordinate and score was identical.
 - ENABLE (173k words) builds a 6.4 MB GADDAG in about 1 s. A full 2-ply decision takes about 0.6 s on 4 cores.
@@ -104,7 +109,9 @@ Modelled on Stockfish's fishtest:
 - **Paired games:** games 2k and 2k+1 use the same tile sequence with the seats swapped, which cancels most of the draw luck.
 - **Parallel games:** `--parallel N` (default: all cores) plays N games at once and splits the cores between them.
 - **SPRT:** `--sprt ELO0,ELO1` keeps playing until a sequential probability ratio test accepts "a is ELO1 stronger" (H1) or "a is not" (H0), with 5% error rates (`--sprt-alpha`). `--games` is the cap. The test uses the normal approximation of the pentanomial model over pair scores. The summary also prints an Elo estimate with a 95% confidence interval.
-- **Bot specs:** `TYPE[+MOD...]`, where TYPE is `greedy`, `static`, `sim1` or `sim2`. The modifiers `noend`, `nopeg`, `noinfer`, `noexch` and `norace` turn individual features off, `win` ranks by win probability, and `s<N>` sets the maximum number of samples. That makes A/B tests one-liners, e.g. `--a sim2 --b sim2+noinfer`.
+- **Points SPRT:** `--sprt-points M0,M1` runs the same test on the average points margin per pair, in points per game. Re-scoring past runs both ways, the margin's t-statistic was about 2.4× that of wins for changes meant to score more (solvers: +5.96 vs +2.52), so it needs about 6× fewer games. Win mode deliberately gives up points to win more (its margin was flat while it won 53%), so test win-mode changes with `--sprt`.
+- **SPSA tuning:** `tune --a SPEC --params name[:start]:c,...` tunes parameters the way Stockfish does on fishtest. Each iteration moves every parameter by ±c at random, plays a pair of games between the + and − versions, and steps every parameter towards the side that scored more (`--lr`, default 0.1). One pair estimates the gradient for all parameters at once. Iterations run in parallel and are applied as they finish. The answer is the average over the second half, and the command prints a `--sprt-points` line to verify it. Tunable: `w_opp w_tail w_next tau tail_frac race_z win_tol win_bag`, each with a matching bot modifier (`wopp0.7`, `tau12`, `racez2.5`, …).
+- **Bot specs:** `TYPE[+MOD...]`, where TYPE is `greedy`, `static`, `sim1` or `sim2`. The modifiers `noend`, `nopeg`, `noinfer`, `noexch` and `norace` turn individual features off, `weighted` turns win mode off, and `s<N>` sets the maximum number of samples. That makes A/B tests one-liners, e.g. `--a sim2 --b sim2+noinfer`.
 - **Resuming:** `--start N` resumes an interrupted run on the same seeds. With time-limited endgame search, a resumed game can differ slightly, because search depth depends on machine load.
 
 ## Self-play results (ENABLE)
@@ -120,6 +127,8 @@ Every two games use the same tile sequence with the seats swapped. "±" is 1 sta
 | static + endgame & pre-endgame solvers vs static without (SPRT 0,15; 0.5 s / 1 s budgets) | 258 | 134-120-1 | +8.3 ± 5.6; **Elo +21 (95% CI +5 to +37), H1 accepted** |
 | sim2 + win mode vs sim2 weighted (SPRT 0,15; stopped by time limit; before the fixes below) | 426 | 218-207-1 | −7.8 ± 4.9; LLR +0.12, no decision |
 | sim2 + win mode (win% only late, noise ties by equity) vs sim2 weighted (SPRT 0,15) | 330 | 170-158-2 | −0.4 ± 5.6; Elo +13 (95% CI −1 to +27), LLR +1.54, no decision |
+| ... plus racing that keeps near-ties (SPRT 0,15, same seeds) | 254 | 134-118-2 | +0.2 ± 6.1; **Elo +22 (95% CI +6 to +38), H1 accepted** — now the default |
+| static vs greedy (points SPRT 0,10; smoke test) | 50 | 36-13-1 | +46.7 (95% CI +23 to +70); H1 accepted after 50 games |
 | sim2 counting opponent fully (`wopp1+wtail0`) vs default weights (SPRT 0,15) | 330 | 168-161-1 | +2.3 ± 4.8; Elo +7 (95% CI −22 to +37), no decision |
 
 Leave valuation is worth about 33 points per game, and that result is solid. The trained values are as good as the heuristic but no better on ENABLE.

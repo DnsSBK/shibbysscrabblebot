@@ -28,7 +28,7 @@ impl Player {
             (c.peg_ms == 0, "+nopeg"),
             (!c.infer, "+noinfer"),
             (!c.exchanges, "+noexch"),
-            (c.mode == crate::strategy::Mode::WinProb, "+win"),
+            (c.mode == crate::strategy::Mode::Weighted && c.plies > 0, "+weighted"),
             (!c.race && c.plies > 0, "+norace"),
         ] {
             if off {

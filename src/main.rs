@@ -69,7 +69,8 @@ strategy:
   --peg-ms N              pre-endgame solver time with 1-6 tiles in the bag (default 3000)
   --peg-candidates N      plays the pre-endgame solver evaluates (default 10, + top-3 by score + pass)
   --no-endgame, --no-peg  turn those solvers off
-  --mode weighted|lexi|win  weighted equity (default), strict priority order, or win probability
+  --mode win|weighted|lexi  win probability late in the game (default; equity before --win-bag),
+                          weighted equity throughout, or strict priority order
   --spread N              your score minus the opponent's before this move (for win%; default 0)
   --win-bag N             win mode only once the bag has <= N tiles; equity before (default 20)
   --win-tol X             win% gaps below X are ties, broken by equity (default 0.01)
@@ -84,7 +85,7 @@ strategy:
 self-play / training:
   --games N               games (selfplay default 10, train-leaves default 2000)
   --a SPEC, --b SPEC      TYPE[+MOD...]: TYPE = greedy | static | sim1 | sim2,
-                          MOD = noend | nopeg | noinfer | noexch | win | norace |
+                          MOD = noend | nopeg | noinfer | noexch | weighted | norace |
                           s<N> (max samples, e.g. s64) | wopp<X> | wtail<X> | wnext<X> |
                           winbag<N> | wintol<X> | tau<X> | tailfrac<X> | racez<X>
                           (defaults sim2 vs greedy)
@@ -180,7 +181,8 @@ fn main() {
     let score_tol = args.value("--score-tol").unwrap_or(3.0);
     let opp_tol = args.value("--opp-tol").unwrap_or(2.0);
     match args.value::<String>("--mode").as_deref() {
-        None | Some("weighted") => cfg.mode = Mode::Weighted,
+        None => {}
+        Some("weighted") => cfg.mode = Mode::Weighted,
         Some("lexi") | Some("lexicographic") => cfg.mode = Mode::Lexicographic { score_tol, opp_tol },
         Some("win") | Some("winprob") => cfg.mode = Mode::WinProb,
         Some(m) => die(&format!("unknown mode {m}")),
@@ -355,6 +357,7 @@ fn player(spec: &str, cfg: &Config) -> Player {
             "noinfer" => c.infer = false,
             "noexch" => c.exchanges = false,
             "win" => c.mode = Mode::WinProb,
+            "weighted" => c.mode = Mode::Weighted,
             m if m.starts_with("winbag") && m[6..].parse::<usize>().is_ok() => c.win_bag = m[6..].parse().unwrap(),
             m if m.starts_with("wintol") && m[6..].parse::<f64>().is_ok() => c.win_tol = m[6..].parse().unwrap(),
             m if m.starts_with("wopp") && m[4..].parse::<f64>().is_ok() => c.w_opp = m[4..].parse().unwrap(),
@@ -365,7 +368,7 @@ fn player(spec: &str, cfg: &Config) -> Player {
             m if m.starts_with("racez") && m[5..].parse::<f64>().is_ok() => c.race_z = m[5..].parse().unwrap(),
             m if m.starts_with('s') && m[1..].parse::<usize>().is_ok() => c.samples = m[1..].parse().unwrap(),
             "norace" => c.race = false,
-            _ => die(&format!("unknown player modifier {m} (noend|nopeg|noinfer|noexch|win|norace|s<N>|wopp<X>|wtail<X>|wnext<X>|winbag<N>|wintol<X>|tau<X>|tailfrac<X>|racez<X>)")),
+            _ => die(&format!("unknown player modifier {m} (noend|nopeg|noinfer|noexch|win|weighted|norace|s<N>|wopp<X>|wtail<X>|wnext<X>|winbag<N>|wintol<X>|tau<X>|tailfrac<X>|racez<X>)")),
         }
     }
     Player::Bot(c)

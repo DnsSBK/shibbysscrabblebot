@@ -185,7 +185,7 @@ impl Default for Config {
             win_bag: 20,
             win_tol: 0.01,
             win_tie_z: 1.0,
-            mode: Mode::Weighted,
+            mode: Mode::WinProb,
             threads: std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1),
             seed: 0x5C2A_BB1E,
         }

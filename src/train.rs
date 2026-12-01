@@ -17,7 +17,7 @@ use crate::tiles::index_char;
 const N: usize = N_FEATURES + 1; // + bias
 
 pub fn train(g: &Gaddag, mut model: LeaveModel, games: usize, rounds: usize, lambda: f64, cfg: &Config) -> LeaveModel {
-    let bot = Player::Bot(Config { plies: 0, threads: 1, ..cfg.clone() });
+    let bot = Player::Bot(Config { plies: 0, threads: 1, mode: crate::strategy::Mode::Weighted, ..cfg.clone() });
     for round in 0..rounds {
         let t = std::time::Instant::now();
         let seeds: Vec<u64> = (0..games as u64).map(|i| cfg.seed ^ (round as u64) << 40 ^ i).collect();
@@ -106,7 +106,7 @@ fn solve(mut a: Vec<[f64; N]>, mut b: [f64; N]) -> [f64; N] {
 pub fn train_winprob(g: &Gaddag, leaves: &LeaveModel, games: usize, cfg: &Config) -> crate::winprob::WinModel {
     use crate::winprob::WinModel;
     let t = std::time::Instant::now();
-    let bot = Player::Bot(Config { plies: 0, threads: 1, endgame_ms: 0, peg_ms: 0, ..cfg.clone() });
+    let bot = Player::Bot(Config { plies: 0, threads: 1, mode: crate::strategy::Mode::Weighted, endgame_ms: 0, peg_ms: 0, ..cfg.clone() });
     let start = WinModel::default();
     let seeds: Vec<u64> = (0..games as u64).map(|i| cfg.seed ^ 0xA11CE ^ i).collect();
     let results = par_map(&seeds, cfg.threads, |&s| play_game(g, [leaves, leaves], &start, [&bot, &bot], s, false));
@@ -170,7 +170,7 @@ pub fn train_superleaves(
 ) -> LeaveModel {
     use crate::leave::{leave_key, LeaveTable, MAX_LEAVE};
     use std::collections::HashMap;
-    let bot = Player::Bot(Config { plies: 0, threads: 1, endgame_ms: 0, peg_ms: 0, ..cfg.clone() });
+    let bot = Player::Bot(Config { plies: 0, threads: 1, mode: crate::strategy::Mode::Weighted, endgame_ms: 0, peg_ms: 0, ..cfg.clone() });
     let win = crate::winprob::WinModel::default();
     const CHUNK: usize = 4000;
     for round in 0..rounds {
