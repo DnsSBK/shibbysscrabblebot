@@ -842,7 +842,7 @@ fn sample(ctx: &Ctx, c: &Cand, i: usize, base: Option<&LineBests>) -> (i32, f64,
     if cfg.plies < 2 {
         // I am to move after their reply; my leave is worth its value.
         let spread_now = after_reply + e.leave_value;
-        let win = if ctx.win.has_racks() {
+        let win = if ctx.win.has_racks() && bag2 > 0 {
             1.0 - ctx.win.after_move_racks(-after_reply, opp_leave, e.leave_value, bag2)
         } else {
             ctx.win.to_move(spread_now, bag2)

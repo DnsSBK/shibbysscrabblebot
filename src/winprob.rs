@@ -65,7 +65,12 @@ impl WinModel {
     /// P(win) for a player who has just moved, given the points spread (without
     /// leaves), their leave value and the opponent's last leave value.
     #[inline]
+    /// With the bag empty, "leaves" are tiles about to be scored as points, which
+    /// the fit never saw (it zeroes them there), so they count at face value.
     pub fn after_move_racks(&self, spread: f64, my_leave: f64, opp_leave: f64, bag: usize) -> f64 {
+        if bag == 0 {
+            return self.after_move(spread + my_leave, 0);
+        }
         self.after_move(spread + self.wl * my_leave - self.wo * opp_leave, bag)
     }
 
