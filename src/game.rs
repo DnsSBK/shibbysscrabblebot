@@ -4,7 +4,7 @@ use crate::board::{generate_moves, Board};
 use crate::gaddag::Gaddag;
 use crate::leave::LeaveModel;
 use crate::rng::Rng;
-use crate::strategy::{decide, Action, Config, Disagreement, Knowledge, OppLast};
+use crate::strategy::{decide, Action, Config, Disagreement, Knowledge, OppAction, OppLast};
 use crate::winprob::WinModel;
 use crate::tiles::*;
 
@@ -27,6 +27,7 @@ impl Player {
             (c.endgame_ms == 0, "+noend"),
             (c.peg_ms == 0, "+nopeg"),
             (!c.infer, "+noinfer"),
+            (c.infer && !c.infer_exchanges, "+noxinfer"),
             (!c.exchanges, "+noexch"),
             (c.mode == crate::strategy::Mode::Weighted && c.plies > 0, "+weighted"),
             (!c.race && c.plies > 0, "+norace"),
@@ -133,13 +134,14 @@ pub fn play_game(g: &Gaddag, leaves: [&LeaveModel; 2], win: [&WinModel; 2], play
         };
         match &action {
             Some(Action::Play(m)) => {
-                last_play[p] = Some(OppLast { board_before: board.clone(), mv: m.clone() });
+                last_play[p] = Some(OppLast { board_before: board.clone(), action: OppAction::Play(m.clone()) });
                 board.place(m);
                 scores[p] += m.score;
                 racks[p] = racks[p].minus(&m.used());
                 scoreless = 0;
             }
             Some(Action::Exchange(r)) => {
+                last_play[p] = Some(OppLast { board_before: board.clone(), action: OppAction::Exchange(r.len()) });
                 racks[p] = racks[p].minus(r);
                 scoreless += 1;
             }

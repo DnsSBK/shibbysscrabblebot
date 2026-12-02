@@ -128,6 +128,8 @@ pub struct Config {
     pub exchanges: bool,
     /// Infer the opponent's kept tiles from their last play.
     pub infer: bool,
+    /// Also infer from exchanges (what a player keeps when exchanging N).
+    pub infer_exchanges: bool,
     /// Softness of the inference, in equity points.
     pub infer_tau: f64,
     /// Reuse the opponent's reply search across candidates (exact; for testing).
@@ -175,6 +177,7 @@ impl Default for Config {
             big_play: 50,
             exchanges: true,
             infer: true,
+            infer_exchanges: true,
             infer_tau: 10.0,
             reuse_replies: true,
             infer_proposals: 4,
@@ -257,7 +260,15 @@ pub struct Decision {
 #[derive(Clone)]
 pub struct OppLast {
     pub board_before: Board,
-    pub mv: Move,
+    pub action: OppAction,
+}
+
+/// What the opponent did last turn, as far as we can see it.
+#[derive(Clone)]
+pub enum OppAction {
+    Play(Move),
+    /// Exchanged this many tiles (which ones is hidden).
+    Exchange(usize),
 }
 
 // --------------------------------------------------------------------------- //
@@ -357,7 +368,12 @@ fn opponent_racks(
     let Some(last) = opp_last.filter(|_| cfg.infer) else {
         return (sample_racks(pool, samples, rng), None);
     };
-    let played = last.mv.used();
+    let mv = match &last.action {
+        OppAction::Play(mv) => mv,
+        OppAction::Exchange(_) if !cfg.infer_exchanges => return (sample_racks(pool, samples, rng), None),
+        OppAction::Exchange(n) => return exchange_racks(g, leaves, pool, &last.board_before, *n, cfg, rng),
+    };
+    let played = mv.used();
     let kept_n = RACK_SIZE.saturating_sub(played.len());
     if kept_n == 0 {
         // They played all 7: nothing was kept, nothing to infer.
@@ -371,7 +387,7 @@ fn opponent_racks(
     uniq.sort_unstable();
     uniq.dedup();
     let an = Analysis::new(&last.board_before, g);
-    let their_eq = last.mv.score as f64;
+    let their_eq = mv.score as f64;
     let uniq_w = par_map(&uniq, cfg.threads, |kept| {
         let eq_x = their_eq + leaves.value(kept);
         let rack_before = played.plus(kept);
@@ -400,6 +416,67 @@ fn opponent_racks(
         }
         let kept = proposals[idx];
         let fresh = draw(&pool.minus(&kept), rack_size - kept.len(), 1, rng)[0];
+        racks.push(kept.plus(&fresh));
+        target += step;
+    }
+    (racks, Some(ess))
+}
+
+/// Opponent racks after they exchanged `n` tiles. Their rack before was 7
+/// unseen tiles R; they kept the best `7 - n` of them (K) and drew `n` fresh
+/// tiles before putting the rest back. Each proposed R is weighted by how
+/// reasonable the exchange was: exp(−(best option − value(K)) / τ), where the
+/// best option is the better of their best play and keeping K. A rack that held
+/// a strong play makes the exchange unlikely; a clumsy rack makes it natural.
+fn exchange_racks(
+    g: &Gaddag,
+    leaves: &LeaveModel,
+    pool: &Rack,
+    board_before: &Board,
+    n: usize,
+    cfg: &Config,
+    rng: &mut Rng,
+) -> (Vec<Rack>, Option<f64>) {
+    let samples = cfg.samples.max(1);
+    let kept_n = RACK_SIZE.saturating_sub(n);
+    if kept_n == 0 || pool.len() < RACK_SIZE + n {
+        return (sample_racks(pool, samples, rng), None);
+    }
+    let proposals = draw(pool, RACK_SIZE, samples * cfg.infer_proposals.max(1), rng);
+    let mut uniq: Vec<Rack> = proposals.clone();
+    uniq.sort_unstable();
+    uniq.dedup();
+    let an = Analysis::new(board_before, g);
+    let scored = par_map(&uniq, cfg.threads, |r| {
+        let kept = kept_subsets(r)
+            .into_iter()
+            .filter(|k| k.len() == kept_n)
+            .max_by(|a, b| leaves.value(a).total_cmp(&leaves.value(b)))
+            .unwrap_or_default();
+        let eq_x = leaves.value(&kept);
+        let best = best_value(g, &an, r, |m| m.score as f64 + leaves.value(m.leave)).unwrap_or(f64::NEG_INFINITY);
+        (kept, (-(best - eq_x).max(0.0) / cfg.infer_tau).exp())
+    });
+    let wmap: HashMap<Rack, (Rack, f64)> = uniq.into_iter().zip(scored).collect();
+    let weights: Vec<f64> = proposals.iter().map(|r| wmap[r].1).collect();
+    let total: f64 = weights.iter().sum();
+    if total <= 0.0 {
+        return (sample_racks(pool, samples, rng), None);
+    }
+    let ess = total * total / weights.iter().map(|w| w * w).sum::<f64>();
+    let step = total / samples as f64;
+    let mut target = rng.unit() * step;
+    let (mut acc, mut idx) = (0.0, 0);
+    let mut racks = Vec::with_capacity(samples);
+    for _ in 0..samples {
+        while acc + weights[idx] < target && idx + 1 < weights.len() {
+            acc += weights[idx];
+            idx += 1;
+        }
+        let r = proposals[idx];
+        let kept = wmap[&r].0;
+        // the fresh tiles were drawn before the exchanged ones went back
+        let fresh = draw(&pool.minus(&r), n, 1, rng)[0];
         racks.push(kept.plus(&fresh));
         target += step;
     }

@@ -28,7 +28,7 @@ use gaddag::Gaddag;
 use game::{play_game, Player};
 use leave::LeaveModel;
 use std::time::Instant;
-use strategy::{decide, empirical_odds, letter_odds, unseen_pool, Config, Knowledge, LetterOdds, Mode, OppLast};
+use strategy::{decide, empirical_odds, letter_odds, unseen_pool, Config, Knowledge, LetterOdds, Mode, OppAction, OppLast};
 use winprob::WinModel;
 use tiles::{index_char, sq_from_char, Rack, EMPTY};
 
@@ -49,7 +49,8 @@ commands:
 position:
   --rack STR              your rack, '?' = blank
   --board FILE            15 rows of 15 cells: letters = tiles (lowercase = blank), '.' = empty
-  --opp-last \"POS WORD\"   the opponent's last play, already on --board, for rack inference.
+  --opp-last \"POS WORD\"   the opponent's last play, already on --board, for rack inference
+                          (\"-N\" = they exchanged N tiles);
                           8H = across from row 8 col H, H8 = down. Letters that were
                           already on the board before it go in parentheses: \"8D Q(U)IET\"
   --top N                 actions to print (default 15)
@@ -88,7 +89,7 @@ strategy:
 self-play / training:
   --games N               games (selfplay default 10, train-leaves default 2000)
   --a SPEC, --b SPEC      TYPE[+MOD...]: TYPE = greedy | static | sim1 | sim2,
-                          MOD = noend | nopeg | noinfer | noexch | weighted | norace |
+                          MOD = noend | nopeg | noinfer | noxinfer | noexch | weighted | norace |
                           s<N> (max samples, e.g. s64) | wopp<X> | wtail<X> | wnext<X> |
                           winbag<N> | wintol<X> | tau<X> | tailfrac<X> | racez<X>
                           (defaults sim2 vs greedy)
@@ -372,6 +373,7 @@ fn player(spec: &str, cfg: &Config) -> Player {
             "noend" => c.endgame_ms = 0,
             "nopeg" => c.peg_ms = 0,
             "noinfer" => c.infer = false,
+            "noxinfer" => c.infer_exchanges = false,
             "noexch" => c.exchanges = false,
             "win" => c.mode = Mode::WinProb,
             "weighted" => c.mode = Mode::Weighted,
@@ -403,7 +405,14 @@ fn parse_rack(s: &str) -> Rack {
 /// Parse "8H Q(U)IET" for a play that is already on `board`; returns the board
 /// before it and the play itself (with its score, recomputed and validated).
 fn parse_opp_last(g: &Gaddag, board: &Board, notation: &str) -> Result<OppLast, String> {
-    let bad = || format!("cannot parse --opp-last {notation:?}; expected e.g. \"8H Q(U)IET\"");
+    let bad = || format!("cannot parse --opp-last {notation:?}; expected e.g. \"8H Q(U)IET\" or \"-5\" (exchanged 5)");
+    if let Some(n) = notation.trim().strip_prefix('-') {
+        let n: usize = n.parse().map_err(|_| bad())?;
+        if !(1..=tiles::RACK_SIZE).contains(&n) {
+            return Err(bad());
+        }
+        return Ok(OppLast { board_before: board.clone(), action: OppAction::Exchange(n) });
+    }
     let mut it = notation.split_whitespace();
     let (coord, word) = (it.next().ok_or_else(bad)?, it.next().ok_or_else(bad)?);
     let horizontal = coord.starts_with(|c: char| c.is_ascii_digit());
@@ -457,7 +466,7 @@ fn parse_opp_last(g: &Gaddag, board: &Board, notation: &str) -> Result<OppLast, 
             t == placed
         })
         .ok_or_else(|| format!("--opp-last {notation:?} is not a legal play on the board before it"))?;
-    Ok(OppLast { board_before: before, mv })
+    Ok(OppLast { board_before: before, action: OppAction::Play(mv) })
 }
 
 fn print_odds(title: &str, mut odds: Vec<LetterOdds>) {
@@ -477,7 +486,10 @@ fn report(g: &Gaddag, k: &Knowledge, board: &Board, rack: &Rack, cfg: &Config, t
     println!("{board}");
     println!("Rack: {rack}");
     if let Some(l) = last {
-        println!("Opponent's last play: {} {} for {} (used {})", l.mv.coord(), l.mv.word_string(), l.mv.score, l.mv.used());
+        match &l.action {
+            OppAction::Play(mv) => println!("Opponent's last play: {} {} for {} (used {})", mv.coord(), mv.word_string(), mv.score, mv.used()),
+            OppAction::Exchange(n) => println!("Opponent's last turn: exchanged {n}"),
+        }
     }
     let pool = unseen_pool(board, rack);
     println!("\nUnseen tiles ({}): {pool}", pool.len());
