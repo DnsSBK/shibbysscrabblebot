@@ -177,6 +177,15 @@ Two things stand out:
 
 `wopp0.75+wtail0.1` keeps the priority order (my points 1 > opponent's points 0.75 > big plays 0.1) and gets nearly all of the gain.
 
+**Checked in games, it did not hold up.**
+- `sim2+wopp0.75+wtail0.1+s256` vs `sim2` over 976 paired games (two back-to-back runs, seed 171) gave −0.7 ± 2.5 points per game (95% CI −5.6 to +4.1), with 250 pairs won and 232 lost.
+- The screen's +4.5 is outside that interval, so it overstated the gain. The defaults stay.
+- The likely cause is the reference itself:
+  - its greedy 4-turn playout values the plain spread, so it rewards matching its objective;
+  - the bot's discounted opponent term may be compensating for an upward bias in its own reply estimate, which the reference doesn't share.
+- **Lesson:** a screen ranks changes cheaply, but its point estimates need calibrating against games. The static control went the other way: the screen gave −7.2 where games gave −13.5.
+- **What the audit does establish:** candidate generation is not where points are lost. Any further gain has to come from ranking the candidates the bot already simulates.
+
 ## Self-play results (ENABLE)
 
 Every two games use the same tile sequence with the seats swapped. "±" is 1 standard error of the average margin.
@@ -203,6 +212,7 @@ Every two games use the same tile sequence with the seats swapped. "±" is 1 sta
 | sim2 with exchange inference vs without (points SPRT 0,3) | 66 | 34-33-0 | −1.6 points/game (95% CI −5.1 to +1.9); H0 accepted, off by default |
 | sim2 with 20 candidates × 256 samples vs 15 × 128 (same time per game after the speedup; points SPRT 0,3; stopped by time limit) | 290 | 142-145-3 | +0.4 points/game (95% CI −10 to +11, paired); LLR −0.11, no decision; defaults kept |
 | sim2 with 30 candidates × 192 samples vs 15 × 128 (same time; points SPRT 0,3; stopped by time limit) | 258 | 125-132-1 | −1.9 points/game (95% CI −12 to +8, paired); LLR −0.44, no decision; defaults kept |
+| sim2 with `wopp0.75+wtail0.1+s256` (the best screen) vs sim2 (two runs of fixed games, pooled, seed 171) | 976 | 250-232 pairs | −0.7 points/game (95% CI −5.6 to +4.1, paired); not adopted |
 
 Leave valuation is worth about 33 points per game, and that result is solid. The trained values are as good as the heuristic but no better on ENABLE.
 
