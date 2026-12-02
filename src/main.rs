@@ -9,6 +9,7 @@
 //! scrabble-bot <words.txt> tune         --a sim2 --params w_opp:0.2,w_tail:0.15 [--iters 300]
 //! ```
 
+mod audit;
 mod board;
 mod defence;
 mod gaddag;
@@ -44,6 +45,10 @@ commands:
   train-superleaves       learn a value for every common leave (on top of --leaves), write to --out
   train-board             learn what opening premium squares costs (board features) on top of --leaves, write to --out
   train-winprob           fit the win-probability model from self-play, write it to --out
+  audit                   where bot --a loses points: its midgame decisions in --games self-play
+                          games against a deeper reference search (see --ref-*)
+  screen                  how often bot --b decides differently from --a on those positions, and
+                          what the changes are worth by the reference (a quick test before selfplay)
   tune                    SPSA-tune parameters of bot --a by self-play (see --params)
 
 position:
@@ -85,6 +90,12 @@ strategy:
   --sim-ms N              stop simulating after N ms (default: no limit)
   --score-tol X           lexi: keep actions within X points of the best (default 3)
   --opp-tol X             lexi: then within X of the lowest expected reply (default 2)
+
+audit / screen:
+  --ref-plies N           turns the reference plays out, the option included (default 4)
+  --ref-cands N           plays the reference considers, plus 3 exchanges and the bots' picks (default 25)
+  --ref-select N          racks the reference uses to pick its favourite (default 200)
+  --ref-estimate N        fresh racks to compare the favourite with the bot's pick (default 400)
 
 self-play / training:
   --games N               games (selfplay default 10, train-leaves default 2000)
@@ -236,7 +247,9 @@ fn main() {
     let games: Option<usize> = args.value("--games");
     let start: usize = args.value("--start").unwrap_or(1);
     let a_type: String = args.value("--a").unwrap_or_else(|| "sim2".into());
-    let b_type: String = args.value("--b").unwrap_or_else(|| "greedy".into());
+    let b_arg: Option<String> = args.value("--b");
+    let args_had_b = b_arg.is_some();
+    let b_type: String = b_arg.unwrap_or_else(|| "greedy".into());
     let rounds: usize = args.value("--rounds").unwrap_or(3);
     let lambda: f64 = args.value("--lambda").unwrap_or(200.0);
     let out: String = args.value("--out").unwrap_or_else(|| "leaves.txt".into());
@@ -246,6 +259,12 @@ fn main() {
     let params_arg: Option<String> = args.value("--params");
     let iters: usize = args.value("--iters").unwrap_or(200);
     let lr: f64 = args.value("--lr").unwrap_or(0.1);
+    let rc = audit::RefConfig {
+        plies: args.value("--ref-plies").unwrap_or(4),
+        candidates: args.value("--ref-cands").unwrap_or(25),
+        select: args.value("--ref-select").unwrap_or(200),
+        estimate: args.value("--ref-estimate").unwrap_or(400),
+    };
 
     let words_path = args.rest.remove(0);
     let command = args.rest.remove(0);
@@ -313,6 +332,27 @@ fn main() {
             });
             let games = games.unwrap_or(if sprt.is_some() { 2000 } else { 10 });
             selfplay(&g, [&leaves, &leaves_b], [&win, &win_b], [&a, &b], start.max(1) - 1, games, cfg.seed, verbose, parallel, sprt);
+        }
+        "audit" | "screen" => {
+            let a = player(&a_type, &cfg);
+            let games = games.unwrap_or(12);
+            let t = Instant::now();
+            let positions = audit::collect_positions(&g, &leaves, &win, &a, games, cfg.seed, cfg.threads);
+            eprintln!("collected {} midgame positions from {games} games of {} in {:.0?}", positions.len(), a.name(), t.elapsed());
+            let bot = |p: &Player| match p {
+                Player::Bot(c) => c.clone(),
+                Player::Greedy => die("audit and screen need bots, not greedy"),
+            };
+            if command == "audit" {
+                audit::audit(&g, &leaves, &win, &bot(&a), &rc, &positions, games, cfg.threads, cfg.seed);
+            } else {
+                if !args_had_b {
+                    die("screen needs --b, the configuration to compare with --a");
+                }
+                let b = player(&b_type, &cfg);
+                audit::screen(&g, [&leaves, &leaves_b], [&win, &win_b], [&bot(&a), &bot(&b)], [&a.name(), &b.name()], &rc, &positions, games, cfg.threads, cfg.seed);
+            }
+            eprintln!("done in {:.0?}", t.elapsed());
         }
         "tune" => {
             let parallel = parallel.max(1);

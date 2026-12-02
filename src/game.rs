@@ -82,8 +82,21 @@ pub struct DecisionLog {
     pub disagreement: Option<Disagreement>,
 }
 
+/// A position as the player to move saw it (for `audit.rs`).
+#[derive(Clone)]
+pub struct Position {
+    pub board: Board,
+    pub rack: Rack,
+    pub opp_last: Option<OppLast>,
+    pub spread: i32,
+    /// Tiles in the bag.
+    pub bag: usize,
+}
+
 pub struct GameResult {
     pub scores: [i32; 2],
+    /// Every position a player faced, before it moved.
+    pub positions: Vec<Position>,
     pub history: Vec<Turn>,
     /// (seat, log) for every bot decision.
     pub decisions: Vec<(usize, DecisionLog)>,
@@ -112,6 +125,7 @@ pub fn play_game(g: &Gaddag, leaves: [&LeaveModel; 2], win: [&WinModel; 2], play
     let mut last_play: [Option<OppLast>; 2] = [None, None];
     let mut history = Vec::new();
     let mut decisions = Vec::new();
+    let mut positions = Vec::new();
     let mut scoreless = 0;
     let mut turn = 0usize;
 
@@ -119,6 +133,7 @@ pub fn play_game(g: &Gaddag, leaves: [&LeaveModel; 2], win: [&WinModel; 2], play
         let p = turn % 2;
         let before = racks[p];
         let seed_t = seed.wrapping_mul(31).wrapping_add(turn as u64);
+        positions.push(Position { board: board.clone(), rack: racks[p], opp_last: last_play[1 - p].clone(), spread: scores[p] - scores[1 - p], bag: bag.len() });
         let k = Knowledge { leaves: leaves[p], win: win[p], opp_last: last_play[1 - p].as_ref(), spread: scores[p] - scores[1 - p] };
         let (mut action, log) = players[p].choose(g, &k, &board, &racks[p], seed_t);
         if let Some(l) = log {
@@ -184,5 +199,5 @@ pub fn play_game(g: &Gaddag, leaves: [&LeaveModel; 2], win: [&WinModel; 2], play
         println!("{board}");
         println!("Final: P1 {} - P2 {}", scores[0], scores[1]);
     }
-    GameResult { scores, history, decisions }
+    GameResult { scores, positions, history, decisions }
 }
