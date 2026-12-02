@@ -135,6 +135,48 @@ Modelled on Stockfish's fishtest:
 - **Bot specs:** `TYPE[+MOD...]`, where TYPE is `greedy`, `static`, `sim1` or `sim2`. The modifiers `noend`, `nopeg`, `noinfer`, `noexch` and `norace` turn individual features off (`xinfer` turns exchange inference on), `weighted` turns win mode off, and `s<N>` sets the maximum number of samples. That makes A/B tests one-liners, e.g. `--a sim2 --b sim2+noinfer`.
 - **Resuming:** `--start N` resumes an interrupted run on the same seeds. With time-limited endgame search, a resumed game can differ slightly, because search depth depends on machine load.
 
+## Auditing decisions (`audit`, `screen`)
+
+Self-play games are mostly tile luck: a pair of games has a margin standard deviation of about 65 points, so 330 games only resolve effects of about ±10 points per game. Most changes worth making are smaller than that. These two commands compare *decisions* instead of games:
+
+- **Reference search:** both commands score options with a deeper search. It plays each option out for 4 turns (me, opponent, me, opponent) by score + leave, with the opponent's rack and the bag drawn from the unseen tiles. The result is the points spread plus my last leave minus the opponent's.
+- **`audit --a SPEC --games N`:**
+  - Plays N self-play games and keeps every decision with 7+ tiles in the bag.
+  - For each one, the reference picks its favourite of 25 plays, 3 exchanges and the bot's pick, using 250 racks.
+  - It then compares that favourite with the bot's pick on 500 *fresh* racks, so the reference's own selection luck (winner's curse) is not counted against the bot.
+  - It reports the average loss by phase, by rack type, and by why the bot differed: the favourite was never simulated, or it was simulated but ranked lower.
+- **`screen --a SPEC --b SPEC`:** on the same positions, how often B decides differently from A, and the reference's paired estimate of each difference. Only changed decisions carry signal, so a screen resolves about ±1 point per game in roughly 7 minutes.
+- **Caveats:**
+  - The reference is not ground truth. It plays a fixed 4-turn horizon with greedy score + leave play, ignores rack inference, and values the plain points spread, so it favours configurations whose objective matches its own.
+  - Win mode (bag ≤ 20) is still judged on points.
+  - Treat a screen as a filter for what to test in games, not as a replacement for games.
+
+**Audit of the default bot** (`sim2`, 20 games, 379 decisions):
+- It loses 0.75 ± 0.11 points per decision to the reference, about 7 points per game, and agrees with it on 59% of decisions.
+- The loss is spread evenly over the game: 0.77 with 50+ tiles in the bag, 0.54 for 30–49, 0.81 for 21–29, 0.93 for 7–20.
+- **Candidates are not the problem:** the reference's favourite was missing from the bot's candidate list in only 10 decisions, which cost nothing on average.
+- **Ranking is:** 145 decisions (17% of them over 5 points) had the favourite simulated but ranked lower.
+- **Neither direction dominates:** the bot scored too little for its leave about as often as it cashed too many points.
+
+**Screens against the default** (same 379 decisions, 500 racks per comparison):
+
+| B | decisions changed | points per game by the reference |
+|---|---|---|
+| `static` (control: self-play says about −13) | 43.5% | −7.2 ± 1.7 |
+| `sim2+weighted` (win mode off; near-null control) | 2.4% | +0.0 ± 0.2 |
+| `sim2+s256` | 25.1% | +2.6 ± 1.0 |
+| `sim2+s512` | 27.2% | +4.2 ± 0.9 |
+| `sim2+wopp1` | 15.3% | +2.9 ± 0.8 |
+| `sim2+wopp1+wtail0` | 19.3% | +3.8 ± 1.0 |
+| `sim2+wopp0.75+wtail0.1` | 12.7% | +3.7 ± 0.8 |
+| `sim2+wopp1+wtail0+s256` | 28.5% | +4.5 ± 1.0 |
+
+Two things stand out:
+- **The opponent's reply weight:** halving it, plus the tail penalty, costs about 3–4 points per game. Earlier self-play pointed the same way (`wopp1+wtail0`: +2.3 ± 4.8) but could not resolve it.
+- **Samples:** more of them help by about the amount the 330-game budget tests above could not see.
+
+`wopp0.75+wtail0.1` keeps the priority order (my points 1 > opponent's points 0.75 > big plays 0.1) and gets nearly all of the gain.
+
 ## Self-play results (ENABLE)
 
 Every two games use the same tile sequence with the seats swapped. "±" is 1 standard error of the average margin.
