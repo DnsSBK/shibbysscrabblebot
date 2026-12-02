@@ -258,9 +258,20 @@ pub fn audit(g: &Gaddag, leaves: &LeaveModel, win: &WinModel, bot: &Config, rc: 
             paired(&est[0], &est[1])
         };
         let k = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        if k % 25 == 0 {
-            eprintln!("  {k}/{} positions", positions.len());
-        }
+        // one line per position as it finishes, so a run cut short still leaves data
+        eprintln!(
+            "row {k}/{} bag {} rack {} bot {} {} ref {} {} loss {:.2} se {:.2} {}",
+            positions.len(),
+            pos.bag,
+            pos.rack,
+            pick_a.coord(),
+            pick_a.label(),
+            best.coord(),
+            best.label(),
+            loss,
+            se,
+            if considered.contains(&best) { "simulated" } else { "not-simulated" }
+        );
         Audited { bag: pos.bag, rack: pos.rack, in_cands: considered.contains(&best), pick: pick_a, best, loss, se }
     });
 
