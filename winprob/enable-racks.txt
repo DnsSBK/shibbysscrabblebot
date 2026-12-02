@@ -1,0 +1,4 @@
+# scrabble-bot win model: P = 1/(1+exp(-(spread+c)/(s0+s1*sqrt(bag))))
+winprob -15.6204 12.9009 4.1071
+# spread -> spread + wl*my_leave - wo*opp_leave; opp_mean = average opponent leave
+racks 1.1774 1.1266 0.1322

@@ -100,6 +100,7 @@ self-play / training:
                           not for win mode, which gives up points to win more often)
   --sprt-alpha X          SPRT error rates alpha = beta (default 0.05)
   --leaves-b FILE         leave model for bot b (bot a uses --leaves)
+  --winprob-b FILE        win model for bot b (bot a uses --winprob)
   --start N               selfplay: begin at game N of --games (resume an interrupted run)
   --verbose               print every move
   --params SPEC           tune: name[:start]:c,... where c is the perturbation size; names:
@@ -212,6 +213,13 @@ fn main() {
     if let Some(v) = args.value("--win-bag") { cfg.win_bag = v; }
     if let Some(v) = args.value("--win-tol") { cfg.win_tol = v; }
     if let Some(v) = args.value("--win-tie-z") { cfg.win_tie_z = v; }
+    let win_b = match args.value::<String>("--winprob-b") {
+        Some(path) => {
+            let text = std::fs::read_to_string(&path).unwrap_or_else(|e| die(&format!("{path}: {e}")));
+            WinModel::load(&text).unwrap_or_else(|e| die(&format!("{path}: {e}")))
+        }
+        None => win.clone(),
+    };
     let leaves_b = match args.value::<String>("--leaves-b") {
         Some(path) => {
             let text = std::fs::read_to_string(&path).unwrap_or_else(|e| die(&format!("{path}: {e}")));
@@ -301,7 +309,7 @@ fn main() {
                 }
             });
             let games = games.unwrap_or(if sprt.is_some() { 2000 } else { 10 });
-            selfplay(&g, [&leaves, &leaves_b], &win, [&a, &b], start.max(1) - 1, games, cfg.seed, verbose, parallel, sprt);
+            selfplay(&g, [&leaves, &leaves_b], [&win, &win_b], [&a, &b], start.max(1) - 1, games, cfg.seed, verbose, parallel, sprt);
         }
         "tune" => {
             let parallel = parallel.max(1);
@@ -576,7 +584,7 @@ impl Sprt {
 fn selfplay(
     g: &Gaddag,
     leaves: [&LeaveModel; 2],
-    win: &WinModel,
+    win: [&WinModel; 2],
     bots: [&Player; 2],
     first: usize,
     games: usize,
@@ -627,7 +635,8 @@ fn selfplay(
                 if verbose {
                     println!("\n=== Game {} ({} is P{}) ===", i + 1, bots[0].name(), if a_first { 1 } else { 2 });
                 }
-                let r = play_game(g, models, win, players, seed.wrapping_add(1000 + (i / 2) as u64), verbose);
+                let wins = if a_first { [win[0], win[1]] } else { [win[1], win[0]] };
+                let r = play_game(g, models, wins, players, seed.wrapping_add(1000 + (i / 2) as u64), verbose);
                 let (a, b) = if a_first { (r.scores[0], r.scores[1]) } else { (r.scores[1], r.scores[0]) };
                 let a_seat = if a_first { 0 } else { 1 };
                 let logs = r.decisions.into_iter().filter(|(p, _)| *p == a_seat).map(|(_, l)| l).collect();

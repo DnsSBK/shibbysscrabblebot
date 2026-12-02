@@ -550,7 +550,7 @@ fn decide_inner(g: &Gaddag, k: &Knowledge, board: &Board, my_rack: &Rack, cfg: &
             win: if bag == 0 && leave.is_empty() {
                 decided(spread + static_equity)
             } else {
-                k.win.after_move(spread + static_equity, bag - drawn)
+                k.win.after_move_racks(spread + static_equity - leave_value, leave_value, k.win.opp_mean, bag - drawn)
             },
             samples: 0,
             pruned: false,
@@ -754,6 +754,8 @@ fn sample(ctx: &Ctx, c: &Cand, i: usize, base: Option<&LineBests>) -> (i32, f64,
     let opp_out = bag1 == 0 && reply.as_ref().is_some_and(|(m, _)| m.tiles.len() == opp_len);
     let opp_score = reply.as_ref().map_or(0, |(m, _)| m.score) + if opp_out { my_stuck } else { 0 };
     let opp_draw = reply.as_ref().map_or(0, |(m, _)| m.tiles.len()).min(bag1);
+    // what the opponent kept (the known part of their next rack)
+    let opp_leave = reply.as_ref().map_or(ctx.win.opp_mean, |(m, v)| v - m.score as f64);
     let bag2 = bag1 - opp_draw;
     let after_reply = ctx.spread + score - opp_score as f64;
 
@@ -763,7 +765,12 @@ fn sample(ctx: &Ctx, c: &Cand, i: usize, base: Option<&LineBests>) -> (i32, f64,
     if cfg.plies < 2 {
         // I am to move after their reply; my leave is worth its value.
         let spread_now = after_reply + e.leave_value;
-        return (opp_score, 0.0, ctx.win.to_move(spread_now, bag2));
+        let win = if ctx.win.has_racks() {
+            1.0 - ctx.win.after_move_racks(-after_reply, opp_leave, e.leave_value, bag2)
+        } else {
+            ctx.win.to_move(spread_now, bag2)
+        };
+        return (opp_score, 0.0, win);
     }
 
     // ply 2: I draw, then play my best by score + leave
@@ -774,15 +781,15 @@ fn sample(ctx: &Ctx, c: &Cand, i: usize, base: Option<&LineBests>) -> (i32, f64,
     };
     let len2 = rack2.len();
     let best = best_by(g, &an2, &rack2, |m| m.score as f64 + leaves.term(m.leave, bag2.saturating_sub(len2 - m.leave.len())));
-    let (next, bag3) = match &best {
-        Some((m, v)) => (*v, bag2.saturating_sub(m.tiles.len())),
-        None => (0.0, bag2),
+    let (next, next_score, bag3) = match &best {
+        Some((m, v)) => (*v, m.score as f64, bag2.saturating_sub(m.tiles.len())),
+        None => (0.0, 0.0, bag2),
     };
     // After my next move the opponent is to move.
     let win = if bag2 == 0 && best.as_ref().is_some_and(|(m, _)| m.tiles.len() == len2) {
         decided(after_reply + next) // I go out
     } else {
-        ctx.win.after_move(after_reply + next, bag3)
+        ctx.win.after_move_racks(after_reply + next_score, next - next_score, opp_leave, bag3)
     };
     (opp_score, next, win)
 }

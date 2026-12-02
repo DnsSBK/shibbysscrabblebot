@@ -21,7 +21,7 @@ pub fn train(g: &Gaddag, mut model: LeaveModel, games: usize, rounds: usize, lam
     for round in 0..rounds {
         let t = std::time::Instant::now();
         let seeds: Vec<u64> = (0..games as u64).map(|i| cfg.seed ^ (round as u64) << 40 ^ i).collect();
-        let histories = par_map(&seeds, cfg.threads, |&s| play_game(g, [&model, &model], &crate::winprob::WinModel::default(), [&bot, &bot], s, false).history);
+        let histories = par_map(&seeds, cfg.threads, |&s| play_game(g, [&model, &model], [&crate::winprob::WinModel::default(); 2], [&bot, &bot], s, false).history);
 
         let mut xtx = vec![[0.0f64; N]; N];
         let mut xty = [0.0f64; N];
@@ -104,12 +104,12 @@ fn solve(mut a: Vec<[f64; N]>, mut b: [f64; N]) -> [f64; N] {
 /// Fit the win-probability model on positions from static-vs-static self-play:
 /// after every turn, (mover's spread, tiles in the bag, did the mover win?).
 pub fn train_winprob(g: &Gaddag, leaves: &LeaveModel, games: usize, cfg: &Config) -> crate::winprob::WinModel {
-    use crate::winprob::WinModel;
+    use crate::winprob::{Sample, WinModel};
     let t = std::time::Instant::now();
     let bot = Player::Bot(Config { plies: 0, threads: 1, mode: crate::strategy::Mode::Weighted, endgame_ms: 0, peg_ms: 0, ..cfg.clone() });
     let start = WinModel::default();
     let seeds: Vec<u64> = (0..games as u64).map(|i| cfg.seed ^ 0xA11CE ^ i).collect();
-    let results = par_map(&seeds, cfg.threads, |&s| play_game(g, [leaves, leaves], &start, [&bot, &bot], s, false));
+    let results = par_map(&seeds, cfg.threads, |&s| play_game(g, [leaves, leaves], [&start, &start], [&bot, &bot], s, false));
     let mut data = Vec::new();
     for r in &results {
         let outcome = |p: usize| match r.scores[p].cmp(&r.scores[1 - p]) {
@@ -118,13 +118,27 @@ pub fn train_winprob(g: &Gaddag, leaves: &LeaveModel, games: usize, cfg: &Config
             std::cmp::Ordering::Equal => 0.5,
         };
         let mut pts = [0i32; 2];
+        let mut last_leave = [0.0f64; 2];
         for turn in &r.history {
-            pts[turn.player] += turn.score;
             let p = turn.player;
-            data.push(((pts[p] - pts[1 - p]) as f64, turn.bag_after, outcome(p)));
+            pts[p] += turn.score;
+            // leave values only while the bag has tiles (afterwards racks are about to be scored as points)
+            let my_leave = if turn.bag_after > 0 { leaves.value(&turn.leave) } else { 0.0 };
+            last_leave[p] = my_leave;
+            let opp_leave = if turn.bag_after > 0 { last_leave[1 - p] } else { 0.0 };
+            data.push(Sample { spread: (pts[p] - pts[1 - p]) as f64, my_leave, opp_leave, bag: turn.bag_after, y: outcome(p) });
         }
     }
-    let fit = WinModel::fit(&data, &start);
+    let plain = WinModel::fit(&data, &WinModel { wl: 0.0, wo: 0.0, ..start.clone() }, false);
+    let fit = WinModel::fit(&data, &plain, true);
+    eprintln!(
+        "  spread only: log-loss {:.4}; with leaves: {:.4}  (my leave x{:.2}, opponent's leave x{:.2}, opponent average {:+.1})",
+        plain.log_loss(&data),
+        fit.log_loss(&data),
+        fit.wl,
+        fit.wo,
+        fit.opp_mean
+    );
     eprintln!(
         "{games} games, {} positions, {:.1?}: log-loss {:.4} (start) -> {:.4} (fit); always-50% would be {:.4}",
         data.len(),
@@ -135,8 +149,8 @@ pub fn train_winprob(g: &Gaddag, leaves: &LeaveModel, games: usize, cfg: &Config
     );
     // calibration by predicted probability
     let mut bins = [(0.0f64, 0.0f64, 0usize); 10];
-    for &(s, b, y) in &data {
-        let p = fit.after_move(s, b);
+    for &Sample { spread, my_leave, opp_leave, bag, y } in &data {
+        let p = fit.after_move_racks(spread, my_leave, opp_leave, bag);
         let k = ((p * 10.0) as usize).min(9);
         bins[k].0 += p;
         bins[k].1 += y;
@@ -182,7 +196,7 @@ pub fn train_superleaves(
         while done < games {
             let n = CHUNK.min(games - done);
             let seeds: Vec<u64> = (0..n as u64).map(|i| cfg.seed ^ (0x5EAF << 32) ^ ((round as u64) << 40) ^ (done as u64 + i)).collect();
-            let histories = par_map(&seeds, cfg.threads, |&s| play_game(g, [&model, &model], &win, [&bot, &bot], s, false).history);
+            let histories = par_map(&seeds, cfg.threads, |&s| play_game(g, [&model, &model], [&win, &win], [&bot, &bot], s, false).history);
             for h in &histories {
                 for p in 0..2 {
                     let turns: Vec<_> = h.iter().filter(|t| t.player == p).collect();
@@ -251,7 +265,7 @@ pub fn train_board(g: &Gaddag, mut model: LeaveModel, games: usize, rounds: usiz
         let t = std::time::Instant::now();
         let bot = Player::Bot(Config { plies: 0, threads: 1, mode: crate::strategy::Mode::Weighted, endgame_ms: 0, peg_ms: 0, ..cfg.clone() });
         let seeds: Vec<u64> = (0..games as u64).map(|i| cfg.seed ^ 0xB0A2D ^ (round as u64) << 40 ^ i).collect();
-        let histories = par_map(&seeds, cfg.threads, |&s| play_game(g, [&model, &model], &crate::winprob::WinModel::default(), [&bot, &bot], s, false).history);
+        let histories = par_map(&seeds, cfg.threads, |&s| play_game(g, [&model, &model], [&crate::winprob::WinModel::default(); 2], [&bot, &bot], s, false).history);
         let mut xtx = vec![vec![0.0f64; K]; K];
         let mut xty = [vec![0.0f64; K], vec![0.0f64; K]];
         let mut n = 0usize;

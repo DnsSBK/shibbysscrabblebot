@@ -98,7 +98,8 @@ fn refill(rack: &mut Rack, bag: &mut Vec<usize>) {
 }
 
 /// `leaves[i]` is the leave model player `i` uses.
-pub fn play_game(g: &Gaddag, leaves: [&LeaveModel; 2], win: &WinModel, players: [&Player; 2], seed: u64, verbose: bool) -> GameResult {
+/// `win[i]` is the win model player `i` uses.
+pub fn play_game(g: &Gaddag, leaves: [&LeaveModel; 2], win: [&WinModel; 2], players: [&Player; 2], seed: u64, verbose: bool) -> GameResult {
     let mut rng = Rng::new(seed);
     let mut bag: Vec<usize> = (0..27).flat_map(|i| std::iter::repeat_n(i, TILE_COUNTS[i] as usize)).collect();
     rng.shuffle(&mut bag);
@@ -117,7 +118,7 @@ pub fn play_game(g: &Gaddag, leaves: [&LeaveModel; 2], win: &WinModel, players: 
         let p = turn % 2;
         let before = racks[p];
         let seed_t = seed.wrapping_mul(31).wrapping_add(turn as u64);
-        let k = Knowledge { leaves: leaves[p], win, opp_last: last_play[1 - p].as_ref(), spread: scores[p] - scores[1 - p] };
+        let k = Knowledge { leaves: leaves[p], win: win[p], opp_last: last_play[1 - p].as_ref(), spread: scores[p] - scores[1 - p] };
         let (mut action, log) = players[p].choose(g, &k, &board, &racks[p], seed_t);
         if let Some(l) = log {
             decisions.push((p, l));

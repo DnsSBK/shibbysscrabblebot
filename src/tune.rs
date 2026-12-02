@@ -145,8 +145,8 @@ pub fn spsa(
                 let bp = Player::Bot(with_values(base, params, &plus));
                 let bm = Player::Bot(with_values(base, params, &minus));
                 let game_seed = seed.wrapping_add(500_000 + it as u64);
-                let r1 = play_game(g, [leaves, leaves], win, [&bp, &bm], game_seed, false);
-                let r2 = play_game(g, [leaves, leaves], win, [&bm, &bp], game_seed, false);
+                let r1 = play_game(g, [leaves, leaves], [win, win], [&bp, &bm], game_seed, false);
+                let r2 = play_game(g, [leaves, leaves], [win, win], [&bm, &bp], game_seed, false);
                 let margin = ((r1.scores[0] - r1.scores[1]) + (r2.scores[1] - r2.scores[0])) as f64 / 2.0;
                 if tx.send((it, delta, margin)).is_err() {
                     break;
