@@ -70,6 +70,8 @@ pub struct Turn {
     pub leave: Rack,
     /// Bag size after the player drew.
     pub bag_after: usize,
+    /// Board features (`defence.rs`) of the play and how open the board was before it.
+    pub board_feats: Option<([f64; crate::defence::N_BOARD], usize)>,
 }
 
 #[derive(Clone, Debug)]
@@ -124,6 +126,10 @@ pub fn play_game(g: &Gaddag, leaves: [&LeaveModel; 2], win: &WinModel, players: 
             action = None; // illegal: fewer than 7 in the bag
         }
         last_play[p] = None;
+        let board_feats = match &action {
+            Some(Action::Play(m)) => Some((crate::defence::features(&board, m), crate::defence::openness(&board))),
+            _ => None,
+        };
         match &action {
             Some(Action::Play(m)) => {
                 last_play[p] = Some(OppLast { board_before: board.clone(), mv: m.clone() });
@@ -144,7 +150,7 @@ pub fn play_game(g: &Gaddag, leaves: [&LeaveModel; 2], win: &WinModel, players: 
             bag.extend(r.tiles()); // returned after drawing
             rng.shuffle(&mut bag);
         }
-        history.push(Turn { player: p, score: action.as_ref().map_or(0, |a| a.score()), leave, bag_after: bag.len() });
+        history.push(Turn { player: p, score: action.as_ref().map_or(0, |a| a.score()), leave, bag_after: bag.len(), board_feats });
         if verbose {
             let what = match &action {
                 None | Some(Action::Pass) => "pass".to_string(),

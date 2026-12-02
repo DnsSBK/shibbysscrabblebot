@@ -10,6 +10,7 @@
 //! ```
 
 mod board;
+mod defence;
 mod gaddag;
 mod game;
 mod leave;
@@ -41,6 +42,7 @@ commands:
   selfplay                bot --a vs bot --b, alternating who starts
   train-leaves            learn leave values from self-play, write them to --out
   train-superleaves       learn a value for every common leave (on top of --leaves), write to --out
+  train-board             learn what opening premium squares costs (board features) on top of --leaves, write to --out
   train-winprob           fit the win-probability model from self-play, write it to --out
   tune                    SPSA-tune parameters of bot --a by self-play (see --params)
 
@@ -330,6 +332,11 @@ fn main() {
             let out = if out == "leaves.txt" { "winprob.txt".to_string() } else { out };
             std::fs::write(&out, model.save()).unwrap_or_else(|e| die(&format!("{out}: {e}")));
             eprintln!("fitted {model:?}; wrote {out}");
+        }
+        "train-board" => {
+            let model = train::train_board(&g, leaves, games.unwrap_or(20_000), rounds, lambda, &cfg);
+            std::fs::write(&out, model.save()).unwrap_or_else(|e| die(&format!("{out}: {e}")));
+            eprintln!("wrote {out}");
         }
         "train-leaves" => {
             let model = train::train(&g, leaves, games.unwrap_or(2000), rounds, lambda, &cfg);

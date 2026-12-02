@@ -72,6 +72,8 @@ pub struct LeaveModel {
     pub w: [f64; N_FEATURES],
     /// Learned values of individual leaves (superleaves), if any.
     pub table: Option<Arc<LeaveTable>>,
+    /// Weights of the board features in `defence.rs` (zero = board-blind).
+    pub board: [f64; crate::defence::N_BOARD],
 }
 
 impl std::fmt::Debug for LeaveModel {
@@ -111,7 +113,7 @@ impl Default for LeaveModel {
             }
         }
         w[F_QNOU] = -7.0;
-        LeaveModel { w, table: None }
+        LeaveModel { w, table: None, board: [0.0; crate::defence::N_BOARD] }
     }
 }
 
@@ -212,6 +214,11 @@ impl LeaveModel {
             }
         }
         let _ = writeln!(s, "qnou {:.3}", self.w[F_QNOU]);
+        if self.board.iter().any(|&x| x != 0.0) {
+            for (name, x) in crate::defence::BOARD_NAMES.iter().zip(&self.board) {
+                let _ = writeln!(s, "board {name} {x:.3}");
+            }
+        }
         if let Some(t) = &self.table {
             let _ = writeln!(s, "# superleaves: {} leaves", t.len());
             let mut rows: Vec<(String, f32)> = t.iter().map(|(&k, &v)| (key_string(k), v)).collect();
@@ -249,6 +256,13 @@ impl LeaveModel {
                     m.w[F_BALANCE + v * (MAX_LEAVE + 1) + c] = num(x)?;
                 }
                 ["qnou", x] => m.w[F_QNOU] = num(x)?,
+                ["board", name, x] => {
+                    let i = crate::defence::BOARD_NAMES
+                        .iter()
+                        .position(|n| n == name)
+                        .ok_or(format!("line {}: unknown board feature {name:?}", n + 1))?;
+                    m.board[i] = num(x)?;
+                }
                 ["leave", l, x] => {
                     let r = Rack::parse(l).map_err(|e| format!("line {}: {e}", n + 1))?;
                     if r.is_empty() || r.len() > MAX_LEAVE {

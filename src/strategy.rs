@@ -528,7 +528,12 @@ fn decide_inner(g: &Gaddag, k: &Knowledge, board: &Board, my_rack: &Rack, cfg: &
         };
         let out_bonus = if bag == 0 && leave.is_empty() { 2 * pool.value() } else { 0 };
         let leave_value = leaves.term(&leave, bag - drawn);
-        let static_equity = action.score() as f64 + leave_value + out_bonus as f64;
+        // what the move opens up for the opponent (only ranks options; the simulation plays it out)
+        let board_value = match &action {
+            Action::Play(m) if bag > 0 => crate::defence::value(&leaves.board, board, m),
+            _ => 0.0,
+        };
+        let static_equity = action.score() as f64 + leave_value + out_bonus as f64 + board_value;
         Evaluation {
             action,
             leave,
