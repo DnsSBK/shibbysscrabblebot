@@ -90,7 +90,7 @@ self-play / training:
   --games N               games (selfplay default 10, train-leaves default 2000)
   --a SPEC, --b SPEC      TYPE[+MOD...]: TYPE = greedy | static | sim1 | sim2,
                           MOD = noend | nopeg | noinfer | xinfer | noexch | weighted | norace |
-                          s<N> (max samples, e.g. s64) | wopp<X> | wtail<X> | wnext<X> |
+                          s<N> (max samples, e.g. s64) | c<N> (candidates) | wopp<X> | wtail<X> | wnext<X> |
                           winbag<N> | wintol<X> | tau<X> | tailfrac<X> | racez<X>
                           (defaults sim2 vs greedy)
   --parallel N            games played at once (default: all cores; cores are shared out)
@@ -389,9 +389,10 @@ fn player(spec: &str, cfg: &Config) -> Player {
             m if m.starts_with("tau") && m[3..].parse::<f64>().is_ok() => c.infer_tau = m[3..].parse().unwrap(),
             m if m.starts_with("racez") && m[5..].parse::<f64>().is_ok() => c.race_z = m[5..].parse().unwrap(),
             m if m.starts_with('s') && m[1..].parse::<usize>().is_ok() => c.samples = m[1..].parse().unwrap(),
+            m if m.starts_with('c') && m[1..].parse::<usize>().is_ok() => c.candidates = m[1..].parse().unwrap(),
             "norace" => c.race = false,
             "noreuse" => c.reuse_replies = false,
-            _ => die(&format!("unknown player modifier {m} (noend|nopeg|noinfer|noexch|win|weighted|norace|s<N>|wopp<X>|wtail<X>|wnext<X>|winbag<N>|wintol<X>|tau<X>|tailfrac<X>|racez<X>)")),
+            _ => die(&format!("unknown player modifier {m} (noend|nopeg|noinfer|noexch|win|weighted|norace|s<N>|c<N>|wopp<X>|wtail<X>|wnext<X>|winbag<N>|wintol<X>|tau<X>|tailfrac<X>|racez<X>)")),
         }
     }
     Player::Bot(c)

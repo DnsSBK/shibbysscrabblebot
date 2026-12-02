@@ -37,7 +37,7 @@ impl Player {
             }
         }
         if c.plies > 0 {
-            n += &format!("+s{}", c.samples);
+            n += &format!("+s{}+c{}", c.samples, c.candidates);
         }
         let d = Config::default();
         let win_extra = if c.mode == crate::strategy::Mode::WinProb { [(c.win_bag as f64, d.win_bag as f64, "winbag"), (c.win_tol, d.win_tol, "wintol")] } else { [(0.0, 0.0, ""), (0.0, 0.0, "")] };
