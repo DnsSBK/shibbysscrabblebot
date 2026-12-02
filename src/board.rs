@@ -5,7 +5,7 @@
 //! board once; `for_each_move` then enumerates moves for any number of racks on
 //! that board without allocating per move.
 
-use crate::gaddag::{Gaddag, LETTER_BITS, SEP};
+use crate::gaddag::{Gaddag, Node, LETTER_BITS, SEP};
 use crate::tiles::*;
 use std::fmt;
 
@@ -359,6 +359,9 @@ pub struct MoveView<'a> {
     pub score: i32,
     /// Tiles left on the rack after this move (before drawing).
     pub leave: &'a Rack,
+    /// Index of `leave` among the sub-racks of the searched rack, below
+    /// `LEAVE_SLOTS` (see `score_plus_leave`).
+    pub leave_idx: usize,
     cur: &'a [u8; SIZE],
     orig: &'a [u8; SIZE],
 }
@@ -392,40 +395,100 @@ struct Gen<'a, F> {
     anchor: usize,
     cur: [u8; SIZE],
     rack: Rack,
+    /// Letters (not the blank) with at least one copy on `rack`.
+    rack_bits: u32,
+    /// Mixed-radix index of the current rack's sub-rack: sum of count × stride.
+    leave_idx: usize,
+    stride: [u16; 27],
     nplaced: usize,
+    /// Premiums of the current line: (letter multiplier, word multiplier).
+    mult: [(i32, i32); SIZE],
+    /// Running score of the tiles on the path so far: main-word face value
+    /// (letter premiums applied), product of word multipliers, cross words.
+    main: i32,
+    word_mult: i32,
+    cross_total: i32,
     f: F,
 }
 
 impl<F: FnMut(&MoveView)> Gen<'_, F> {
-    fn gen(&mut self, pos: usize, node: u32, leftmost: usize) {
+    /// The score of the current word (without the bingo bonus), summed square
+    /// by square: checks the running totals in debug builds.
+    fn score_from_scratch(&self, start: usize, end: usize) -> i32 {
+        let info = self.info;
+        let (mut main, mut word_mult, mut cross_total) = (0, 1, 0);
+        for c in start..=end {
+            let sq = self.cur[c];
+            if info.row[c] != EMPTY {
+                main += sq_value(sq);
+                continue;
+            }
+            // premium squares only count for newly placed tiles
+            let (lm, wm) = if self.horizontal { multipliers(self.line, c) } else { multipliers(c, self.line) };
+            let v = sq_value(sq) * lm;
+            main += v;
+            word_mult *= wm;
+            if info.has_cross[c] {
+                cross_total += (info.cross_score[c] + v) * wm;
+            }
+        }
+        main * word_mult + cross_total
+    }
+
+    fn gen(&mut self, pos: usize, node: Node, leftmost: usize) {
         let sq = self.info.row[pos];
         if sq != EMPTY {
             if let Some(n) = self.g.child(node, sq_letter(sq)) {
+                let v = sq_value(sq);
+                self.main += v;
                 self.go_on(pos, n, leftmost);
+                self.main -= v;
             }
+            return;
+        }
+        let has_blank = self.rack.counts[BLANK] > 0;
+        if self.rack_bits == 0 && !has_blank {
             return;
         }
         let options = self.g.letters(node) & self.info.cross[pos];
         if options == 0 {
             return;
         }
-        let mut bits = options;
+        let (lm, wm) = self.mult[pos];
+        let (has_cross, cross_score) = (self.info.has_cross[pos], self.info.cross_score[pos]);
+        self.word_mult *= wm;
+        // only letters actually on the rack
+        let mut bits = options & self.rack_bits;
         while bits != 0 {
             let l = bits.trailing_zeros() as usize;
             bits &= bits - 1;
-            if self.rack.counts[l] > 0 {
-                self.rack.counts[l] -= 1;
-                self.nplaced += 1;
-                self.cur[pos] = l as u8;
-                let n = self.g.child(node, l as u8).unwrap();
-                self.go_on(pos, n, leftmost);
-                self.nplaced -= 1;
-                self.rack.counts[l] += 1;
+            self.rack.counts[l] -= 1;
+            if self.rack.counts[l] == 0 {
+                self.rack_bits &= !(1 << l);
             }
-        }
-        if self.rack.counts[BLANK] > 0 {
-            self.rack.counts[BLANK] -= 1;
+            self.leave_idx -= self.stride[l] as usize;
             self.nplaced += 1;
+            self.cur[pos] = l as u8;
+            let v = LETTER_VALUES[l] * lm;
+            let x = if has_cross { (cross_score + v) * wm } else { 0 };
+            self.main += v;
+            self.cross_total += x;
+            let n = self.g.child(node, l as u8).unwrap();
+            self.go_on(pos, n, leftmost);
+            self.main -= v;
+            self.cross_total -= x;
+            self.nplaced -= 1;
+            self.leave_idx += self.stride[l] as usize;
+            self.rack.counts[l] += 1;
+            self.rack_bits |= 1 << l;
+        }
+        if has_blank {
+            self.rack.counts[BLANK] -= 1;
+            self.leave_idx -= self.stride[BLANK] as usize;
+            self.nplaced += 1;
+            // a blank scores 0 itself; its cross word still counts
+            let x = if has_cross { cross_score * wm } else { 0 };
+            self.cross_total += x;
             let mut bits = options;
             while bits != 0 {
                 let l = bits.trailing_zeros() as u8;
@@ -434,13 +497,16 @@ impl<F: FnMut(&MoveView)> Gen<'_, F> {
                 let n = self.g.child(node, l).unwrap();
                 self.go_on(pos, n, leftmost);
             }
+            self.cross_total -= x;
             self.nplaced -= 1;
+            self.leave_idx += self.stride[BLANK] as usize;
             self.rack.counts[BLANK] += 1;
         }
+        self.word_mult /= wm;
         self.cur[pos] = EMPTY;
     }
 
-    fn go_on(&mut self, pos: usize, node: u32, leftmost: usize) {
+    fn go_on(&mut self, pos: usize, node: Node, leftmost: usize) {
         let row = &self.info.row;
         let anchor = self.anchor;
         if pos <= anchor {
@@ -484,34 +550,62 @@ impl<F: FnMut(&MoveView)> Gen<'_, F> {
                 return;
             }
         }
-        let (mut main, mut word_mult, mut cross_total) = (0, 1, 0);
-        for c in start..=end {
-            let sq = self.cur[c];
-            if info.row[c] != EMPTY {
-                main += sq_value(sq);
-                continue;
-            }
-            // premium squares only count for newly placed tiles
-            let (lm, wm) = if self.horizontal { multipliers(self.line, c) } else { multipliers(c, self.line) };
-            let v = sq_value(sq) * lm;
-            main += v;
-            word_mult *= wm;
-            if info.has_cross[c] {
-                cross_total += (info.cross_score[c] + v) * wm;
-            }
-        }
         let bingo = if self.nplaced == RACK_SIZE { 50 } else { 0 };
+        let score = self.main * self.word_mult + self.cross_total + bingo;
+        debug_assert_eq!(score, self.score_from_scratch(start, end) + bingo);
         let view = MoveView {
             horizontal: self.horizontal,
             line: self.line,
             start,
             end,
-            score: main * word_mult + cross_total + bingo,
+            score,
             leave: &self.rack,
+            leave_idx: self.leave_idx,
             cur: &self.cur,
             orig: &info.row,
         };
         (self.f)(&view);
+    }
+}
+
+/// Sub-racks of a 7-tile rack: at most 2^7 (seven different tiles).
+pub const LEAVE_SLOTS: usize = 1 << RACK_SIZE;
+
+/// Strides of the mixed-radix sub-rack index, and the number of sub-racks.
+/// The full rack has index `slots - 1`. A rack with more sub-racks than
+/// `LEAVE_SLOTS` gets every stride 0 and index `usize::MAX` (not cached).
+fn leave_strides(rack: &Rack) -> ([u16; 27], usize) {
+    let mut stride = [0u16; 27];
+    let mut slots = 1usize;
+    for t in 0..27 {
+        if rack.counts[t] > 0 {
+            stride[t] = slots as u16;
+            slots *= rack.counts[t] as usize + 1;
+        }
+    }
+    if slots > LEAVE_SLOTS {
+        return ([0; 27], 0);
+    }
+    (stride, slots)
+}
+
+/// Value function `score + leave_term(leave)` for one search, computing the
+/// leave term once per distinct leave (at most `LEAVE_SLOTS` of them) instead
+/// of once per move. Use a fresh one for every search: the cache is indexed
+/// relative to the searched rack. Oversized racks are not cached.
+pub fn score_plus_leave<L: FnMut(&Rack) -> f64>(mut leave_term: L) -> impl FnMut(&MoveView) -> f64 {
+    let mut memo = [f64::NAN; LEAVE_SLOTS];
+    move |m: &MoveView| {
+        let v = if m.leave_idx < LEAVE_SLOTS {
+            let slot = &mut memo[m.leave_idx];
+            if slot.is_nan() {
+                *slot = leave_term(m.leave);
+            }
+            *slot
+        } else {
+            leave_term(m.leave)
+        };
+        m.score as f64 + v
     }
 }
 
@@ -523,6 +617,7 @@ pub fn for_each_move<F: FnMut(&MoveView)>(g: &Gaddag, an: &Analysis, rack: &Rack
 /// `for_each_move`, restricted to the lines marked in `lines` ([rows, columns]).
 pub fn for_each_move_in<F: FnMut(&MoveView)>(g: &Gaddag, an: &Analysis, rack: &Rack, lines: &[[bool; SIZE]; 2], f: F) {
     let passes = if an.first_move { 1 } else { 2 }; // first move: vertical = transpose of horizontal
+    let (stride, slots) = leave_strides(rack);
     let mut gen = Gen {
         g,
         info: &an.lines[0][0],
@@ -531,6 +626,13 @@ pub fn for_each_move_in<F: FnMut(&MoveView)>(g: &Gaddag, an: &Analysis, rack: &R
         anchor: 0,
         cur: [EMPTY; SIZE],
         rack: *rack,
+        rack_bits: (0..BLANK).filter(|&l| rack.counts[l] > 0).fold(0, |b, l| b | 1 << l),
+        leave_idx: slots.wrapping_sub(1),
+        stride,
+        mult: [(1, 1); SIZE],
+        main: 0,
+        word_mult: 1,
+        cross_total: 0,
         nplaced: 0,
         f,
     };
@@ -543,6 +645,7 @@ pub fn for_each_move_in<F: FnMut(&MoveView)>(g: &Gaddag, an: &Analysis, rack: &R
             gen.horizontal = o == 0;
             gen.line = line;
             gen.cur = info.row;
+            gen.mult = std::array::from_fn(|c| if o == 0 { multipliers(line, c) } else { multipliers(c, line) });
             for a in 0..SIZE {
                 if info.anchor[a] {
                     gen.anchor = a;

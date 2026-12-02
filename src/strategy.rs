@@ -28,7 +28,7 @@
 //!
 //!    `Mode::Lexicographic` instead applies the priorities strictly, with tolerances.
 
-use crate::board::{best_by, best_by_reusing, best_value, changed_lines, line_bests, moves_from, Analysis, Board, LineBests, Move, SIZE};
+use crate::board::{best_by, best_by_reusing, best_value, changed_lines, line_bests, moves_from, score_plus_leave, Analysis, Board, LineBests, Move, SIZE};
 use crate::winprob::WinModel;
 use crate::endgame;
 use crate::preendgame;
@@ -392,7 +392,7 @@ fn opponent_racks(
     let uniq_w = par_map(&uniq, cfg.threads, |kept| {
         let eq_x = their_eq + leaves.value(kept);
         let rack_before = played.plus(kept);
-        let best = best_value(g, &an, &rack_before, |m| m.score as f64 + leaves.value(m.leave)).unwrap_or(eq_x);
+        let best = best_value(g, &an, &rack_before, score_plus_leave(|l| leaves.value(l))).unwrap_or(eq_x);
         (-(best - eq_x).max(0.0) / cfg.infer_tau).exp()
     });
     let wmap: HashMap<Rack, f64> = uniq.into_iter().zip(uniq_w).collect();
@@ -455,7 +455,7 @@ fn exchange_racks(
             .max_by(|a, b| leaves.value(a).total_cmp(&leaves.value(b)))
             .unwrap_or_default();
         let eq_x = leaves.value(&kept);
-        let best = best_value(g, &an, r, |m| m.score as f64 + leaves.value(m.leave)).unwrap_or(f64::NEG_INFINITY);
+        let best = best_value(g, &an, r, score_plus_leave(|l| leaves.value(l))).unwrap_or(f64::NEG_INFINITY);
         (kept, (-(best - eq_x).max(0.0) / cfg.infer_tau).exp())
     });
     let wmap: HashMap<Rack, (Rack, f64)> = uniq.into_iter().zip(scored).collect();
@@ -801,7 +801,7 @@ impl Cand {
 /// tiles after my move, so that leaves are valued the same for every candidate.
 fn reply_bases(ctx: &Ctx, range: std::ops::Range<usize>) -> Vec<LineBests> {
     let idx: Vec<usize> = range.collect();
-    par_map(&idx, ctx.cfg.threads, |&i| line_bests(ctx.g, ctx.an0, &ctx.opp_racks[i], |m| m.score as f64 + ctx.leaves.value(m.leave)))
+    par_map(&idx, ctx.cfg.threads, |&i| line_bests(ctx.g, ctx.an0, &ctx.opp_racks[i], score_plus_leave(|l| ctx.leaves.value(l))))
 }
 
 /// Simulate candidate `c` against opponent rack `i`:
@@ -821,13 +821,18 @@ fn sample(ctx: &Ctx, c: &Cand, i: usize, base: Option<&LineBests>) -> (i32, f64,
     let opp_len = opp.len();
     let reply = match base {
         Some(base) if bag1 > RACK_SIZE => {
-            best_by_reusing(g, an1, opp, base, &c.changed, |m| m.score as f64 + leaves.value(m.leave))
+            best_by_reusing(g, an1, opp, base, &c.changed, score_plus_leave(|l| leaves.value(l)))
         }
-        _ => best_by(g, an1, opp, |m| {
-            let bag_after = bag1.saturating_sub(opp_len - m.leave.len());
-            let out = if bag1 == 0 && m.leave.is_empty() { 2 * my_stuck } else { 0 };
-            m.score as f64 + leaves.term(m.leave, bag_after) + out as f64
-        }),
+        _ => best_by(
+            g,
+            an1,
+            opp,
+            score_plus_leave(|l| {
+                let bag_after = bag1.saturating_sub(opp_len - l.len());
+                let out = if bag1 == 0 && l.is_empty() { 2 * my_stuck } else { 0 };
+                leaves.term(l, bag_after) + out as f64
+            }),
+        ),
     };
     let opp_out = bag1 == 0 && reply.as_ref().is_some_and(|(m, _)| m.tiles.len() == opp_len);
     let opp_score = reply.as_ref().map_or(0, |(m, _)| m.score) + if opp_out { my_stuck } else { 0 };
@@ -858,7 +863,7 @@ fn sample(ctx: &Ctx, c: &Cand, i: usize, base: Option<&LineBests>) -> (i32, f64,
         None => an1.clone(),
     };
     let len2 = rack2.len();
-    let best = best_by(g, &an2, &rack2, |m| m.score as f64 + leaves.term(m.leave, bag2.saturating_sub(len2 - m.leave.len())));
+    let best = best_by(g, &an2, &rack2, score_plus_leave(|l| leaves.term(l, bag2.saturating_sub(len2 - l.len()))));
     let (next, next_score, bag3) = match &best {
         Some((m, v)) => (*v, m.score as f64, bag2.saturating_sub(m.tiles.len())),
         None => (0.0, 0.0, bag2),

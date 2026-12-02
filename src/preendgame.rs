@@ -17,7 +17,7 @@
 //! budget is shared out over every evaluation; each endgame search always
 //! finishes its greedy playout, and deepens while its slice of time lasts.
 
-use crate::board::{best_by, Analysis, Board};
+use crate::board::{best_by, score_plus_leave, Analysis, Board};
 use crate::endgame;
 use crate::gaddag::Gaddag;
 use crate::leave::LeaveModel;
@@ -92,7 +92,7 @@ fn eval_split(
             let an = Analysis::new(&board1, g);
             let bl = left.len();
             let n = opp.len();
-            let reply = best_by(g, &an, opp, |m| m.score as f64 + leaves.term(m.leave, bl.saturating_sub(n - m.leave.len())));
+            let reply = best_by(g, &an, opp, score_plus_leave(|l| leaves.term(l, bl.saturating_sub(n - l.len()))));
             match reply {
                 None => score as f64 + leaves.value(&mine) - leaves.value(opp),
                 Some((om, _)) => {

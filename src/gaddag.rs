@@ -5,10 +5,11 @@
 //! sorted input, which merges identical sub-trees as it goes, so the unminimised
 //! trie never exists in memory. A full ~280k-word lexicon fits in tens of MB.
 //!
-//! Node layout: `masks[n]` has bit L set if the node has an edge for letter L
-//! (0..26 = A..Z, 26 = SEP) and bit 31 set if the node is terminal. The children
-//! live contiguously at `edges[first[n]..]`, ordered by letter, so a child lookup
-//! is a popcount.
+//! Node layout: a `Node` is its `mask`, with bit L set if the node has an edge
+//! for letter L (0..26 = A..Z, 26 = SEP) and bit 31 set if the node is terminal,
+//! plus `first`, where its children start in `edges`, ordered by letter, so a
+//! child lookup is a popcount. Each edge holds the child's `Node` itself rather
+//! than an id, so stepping down the graph is a single memory read.
 
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
@@ -18,11 +19,17 @@ const TERM: u32 = 1 << 31;
 /// Bits of the 26 real letters.
 pub const LETTER_BITS: u32 = (1 << 26) - 1;
 
+/// A GADDAG node: its edge mask (plus terminal bit) and where its children start.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Node {
+    mask: u32,
+    first: u32,
+}
+
 pub struct Gaddag {
-    masks: Vec<u32>,
-    first: Vec<u32>,
-    edges: Vec<u32>,
-    root: u32,
+    edges: Vec<Node>,
+    root: Node,
+    nodes: usize,
     pub word_count: usize,
 }
 
@@ -143,55 +150,50 @@ impl Gaddag {
         let root_pending = b.stack.pop().unwrap();
         let root = b.freeze(root_pending);
 
-        let mut g = Gaddag {
-            masks: b.masks,
-            first: b.first,
-            edges: b.edges,
-            root,
+        let node = |id: u32| Node { mask: b.masks[id as usize], first: b.first[id as usize] };
+        Gaddag {
+            edges: b.edges.iter().map(|&id| node(id)).collect(),
+            root: node(root),
+            nodes: b.masks.len(),
             word_count: words.len(),
-        };
-        g.masks.shrink_to_fit();
-        g.first.shrink_to_fit();
-        g.edges.shrink_to_fit();
-        g
+        }
     }
 
     #[inline]
-    pub fn root(&self) -> u32 {
+    pub fn root(&self) -> Node {
         self.root
     }
 
     pub fn node_count(&self) -> usize {
-        self.masks.len()
+        self.nodes
     }
 
     pub fn memory_bytes(&self) -> usize {
-        4 * (self.masks.len() + self.first.len() + self.edges.len())
+        std::mem::size_of::<Node>() * self.edges.len()
     }
 
     #[inline]
-    pub fn is_terminal(&self, node: u32) -> bool {
-        self.masks[node as usize] & TERM != 0
+    pub fn is_terminal(&self, node: Node) -> bool {
+        node.mask & TERM != 0
     }
 
     /// Bitmask of the real letters (not SEP) that have an edge out of `node`.
     #[inline]
-    pub fn letters(&self, node: u32) -> u32 {
-        self.masks[node as usize] & LETTER_BITS
+    pub fn letters(&self, node: Node) -> u32 {
+        node.mask & LETTER_BITS
     }
 
     #[inline]
-    pub fn child(&self, node: u32, letter: u8) -> Option<u32> {
-        let m = self.masks[node as usize];
+    pub fn child(&self, node: Node, letter: u8) -> Option<Node> {
         let bit = 1u32 << letter;
-        if m & bit == 0 {
+        if node.mask & bit == 0 {
             return None;
         }
-        let idx = self.first[node as usize] + (m & (bit - 1)).count_ones();
+        let idx = node.first + (node.mask & (bit - 1)).count_ones();
         Some(self.edges[idx as usize])
     }
 
-    fn follow(&self, mut node: u32, letters: &[u8]) -> Option<u32> {
+    fn follow(&self, mut node: Node, letters: &[u8]) -> Option<Node> {
         for &l in letters {
             node = self.child(node, l)?;
         }
