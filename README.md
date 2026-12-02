@@ -38,6 +38,14 @@ $B words.txt analyze ... --opp-last "-5"        # the opponent exchanged 5
    **Racing** (similar to Macondo's stopping condition): samples run in rounds of 16. From 32 samples on, any candidate whose paired difference to the current leader (same racks, same bags) is more than 3 standard errors below zero is dropped (`--race-z`). The remaining samples go to the close decisions; in `analyze`, dropped options show their sample count followed by `x`. `--sim-ms` adds a time limit, and `--no-race` turns racing off.
 
    **Reply sharing.** A candidate only changes the lines it touches. For each sampled opponent rack, the bot finds their best play in every row and column of the current board once, and each candidate regenerates only the lines it changed, taking the rest from that table. This gives exactly the same results (a test checks this) and makes the simulation about 19% faster (2.26 s against 2.78 s for 400 samples × 20 candidates on `examples/midgame.txt`). It applies while the bag holds more than 7 tiles after the candidate. `--no-reuse` turns it off.
+
+   **Fast move generation.** Nearly all simulation time is move generation (about 73% for my next turn, 22% for the opponent's reply). Four changes make it about 1.7× faster in self-play, with identical moves and scores (self-play games come out move for move the same):
+   - the generator only tries letters that are on the rack (or every letter, for a blank), instead of every letter the word graph allows and then checking the rack (25% faster on its own);
+   - each GADDAG edge stores the child node's letter mask and first-edge index rather than its id, so a step down the graph is one memory read instead of three (another 25%);
+   - a search values each distinct leave once (a 7-tile rack has at most 128 sub-racks), not once per move;
+   - the score is summed as tiles are placed, not recomputed for every word found (checked against the square-by-square sum in debug builds).
+
+   Sharing one ply-2 search between candidates with the same leave was tried and dropped: it saved under 3%, within benchmark noise.
 4. **Ranking, in your priority order:**
    | priority | term | weight |
    |---|---|---|
@@ -112,7 +120,7 @@ The base leave model is linear in four kinds of feature: holding a given tile, e
 - `cargo test` runs 20 unit tests, including win mode's tie rule, superleave lookup and save/load, SPSA parameter parsing, reply sharing against full search, board features, and the rack-aware win model's parameter recovery: GADDAG membership and cross-sets, scoring, blanks, hooks, hypergeometric odds, rack sampling, exchange enumeration, leave features and save/load, pre-endgame split weights, the endgame search against brute-force minimax, incremental analysis against full analysis over 5 dense random games, and the win model's shape and parameter recovery.
 - **Incremental analysis.** `Analysis::after` recomputes only the rows and columns a move can change (its own lines, and the lines through the empty squares at both ends of the runs it joins). On a real ENABLE game it took 13 µs per move against 51 µs for a full recompute, with identical results. Move generation dominates the midgame, though (586 µs for a 7-tile rack), so the simulation gets only about 5% faster. The endgame search, with small racks (31 µs for 3 tiles), gains much more. Run the benchmark with `WORDS=words.txt cargo test --release bench_ -- --ignored --nocapture`.
 - The move generator was cross-checked against the Python prototype across 102 positions. Every move, coordinate and score was identical.
-- ENABLE (173k words) builds a 6.4 MB GADDAG in about 1 s. A full 2-ply decision takes about 0.6 s on 4 cores.
+- ENABLE (173k words) builds a 6.5 MB GADDAG in about 1 s. A full 2-ply decision takes about 0.35 s on 4 cores.
 
 ## Testing changes (`selfplay`)
 
