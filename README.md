@@ -144,6 +144,9 @@ Every two games use the same tile sequence with the seats swapped. "±" is 1 sta
 | sim2 counting opponent fully (`wopp1+wtail0`) vs default weights (SPRT 0,15) | 330 | 168-161-1 | +2.3 ± 4.8; Elo +7 (95% CI −22 to +37), no decision |
 | static with superleaves vs static with linear leaves (points SPRT 0,3; stopped by time limit) | 880 | 427-450-3 | −1.4 points/game (95% CI −6.4 to +3.5), LLR −1.38 towards H0; not adopted |
 | static with board-aware equity vs without (points SPRT 0,3; stopped early: a sub-point effect can't be decided in time) | 80 | — | +3.5 points/game (95% CI −14 to +21); no decision |
+| sim2 with board equity + rack-aware win model + exchange inference vs sim2 without all three (SPRT 0,20; rack model before its empty-bag fix) | 74 | 33-40-0 | −12.3 points/game (95% CI −21 to −3.6); **H0 accepted**, so each part was tested alone |
+| sim2 with rack-aware win model (after the fix) vs the old model (SPRT 0,20) | 104 | 51-52-1 | −0.9 points/game (95% CI −2.5 to +0.6); Elo −3 (95% CI −10 to +3); H0 accepted, not adopted |
+| sim2 with board-aware equity vs without (points SPRT 0,3; stopped at the game limit) | 330 | 173-157-0 | +3.5 points/game (95% CI −0.5 to +7.5); Elo +17 (95% CI +3 to +31); LLR +1.48, no decision but promising |
 
 Leave valuation is worth about 33 points per game, and that result is solid. The trained values are as good as the heuristic but no better on ENABLE.
 
