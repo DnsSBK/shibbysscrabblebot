@@ -27,7 +27,7 @@ impl Player {
             (c.endgame_ms == 0, "+noend"),
             (c.peg_ms == 0, "+nopeg"),
             (!c.infer, "+noinfer"),
-            (c.infer && !c.infer_exchanges, "+noxinfer"),
+            (c.infer && c.infer_exchanges, "+xinfer"),
             (!c.exchanges, "+noexch"),
             (c.mode == crate::strategy::Mode::Weighted && c.plies > 0, "+weighted"),
             (!c.race && c.plies > 0, "+norace"),

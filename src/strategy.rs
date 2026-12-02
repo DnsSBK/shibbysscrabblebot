@@ -128,7 +128,8 @@ pub struct Config {
     pub exchanges: bool,
     /// Infer the opponent's kept tiles from their last play.
     pub infer: bool,
-    /// Also infer from exchanges (what a player keeps when exchanging N).
+    /// Also infer from exchanges (what a player keeps when exchanging N). Off by
+    /// default: it tested neutral (−1.6 points/game, 95% CI −5.1 to +1.9).
     pub infer_exchanges: bool,
     /// Softness of the inference, in equity points.
     pub infer_tau: f64,
@@ -177,7 +178,7 @@ impl Default for Config {
             big_play: 50,
             exchanges: true,
             infer: true,
-            infer_exchanges: true,
+            infer_exchanges: false,
             infer_tau: 10.0,
             reuse_replies: true,
             infer_proposals: 4,

@@ -89,7 +89,7 @@ strategy:
 self-play / training:
   --games N               games (selfplay default 10, train-leaves default 2000)
   --a SPEC, --b SPEC      TYPE[+MOD...]: TYPE = greedy | static | sim1 | sim2,
-                          MOD = noend | nopeg | noinfer | noxinfer | noexch | weighted | norace |
+                          MOD = noend | nopeg | noinfer | xinfer | noexch | weighted | norace |
                           s<N> (max samples, e.g. s64) | wopp<X> | wtail<X> | wnext<X> |
                           winbag<N> | wintol<X> | tau<X> | tailfrac<X> | racez<X>
                           (defaults sim2 vs greedy)
@@ -283,6 +283,8 @@ fn main() {
             let board = load_board("analyze");
             let rack = parse_rack(&rack_arg.unwrap_or_else(|| die("analyze needs --rack")));
             let last = opp_last_arg.map(|n| parse_opp_last(&g, &board, &n).unwrap_or_else(|e| die(&e)));
+            // an exchange given explicitly is meant to be used
+            let cfg = Config { infer_exchanges: true, ..cfg.clone() };
             report(&g, &Knowledge { leaves: &leaves, win: &win, opp_last: last.as_ref(), spread }, &board, &rack, &cfg, top);
         }
         "moves" => {
@@ -374,6 +376,7 @@ fn player(spec: &str, cfg: &Config) -> Player {
             "nopeg" => c.peg_ms = 0,
             "noinfer" => c.infer = false,
             "noxinfer" => c.infer_exchanges = false,
+            "xinfer" => c.infer_exchanges = true,
             "noexch" => c.exchanges = false,
             "win" => c.mode = Mode::WinProb,
             "weighted" => c.mode = Mode::Weighted,
