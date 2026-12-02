@@ -46,6 +46,8 @@ $B words.txt analyze ... --opp-last "-5"        # the opponent exchanged 5
    - the score is summed as tiles are placed, not recomputed for every word found (checked against the square-by-square sum in debug builds).
 
    Sharing one ply-2 search between candidates with the same leave was tried and dropped: it saved under 3%, within benchmark noise.
+
+   The saved time was spent on wider searches at the same cost per game (20 candidates × 256 samples, and 30 × 192). Neither measurably beat the default 15 × 128 (see results), so the defaults stay. The speedup goes to faster games, and to deeper endgame and pre-endgame searches, which run to a time budget. Use `c<N>` and `s<N>` in a bot spec to try wider searches, e.g. `sim2+c20+s256`.
 4. **Ranking, in your priority order:**
    | priority | term | weight |
    |---|---|---|
@@ -120,7 +122,7 @@ The base leave model is linear in four kinds of feature: holding a given tile, e
 - `cargo test` runs 20 unit tests, including win mode's tie rule, superleave lookup and save/load, SPSA parameter parsing, reply sharing against full search, board features, and the rack-aware win model's parameter recovery: GADDAG membership and cross-sets, scoring, blanks, hooks, hypergeometric odds, rack sampling, exchange enumeration, leave features and save/load, pre-endgame split weights, the endgame search against brute-force minimax, incremental analysis against full analysis over 5 dense random games, and the win model's shape and parameter recovery.
 - **Incremental analysis.** `Analysis::after` recomputes only the rows and columns a move can change (its own lines, and the lines through the empty squares at both ends of the runs it joins). On a real ENABLE game it took 13 µs per move against 51 µs for a full recompute, with identical results. Move generation dominates the midgame, though (586 µs for a 7-tile rack), so the simulation gets only about 5% faster. The endgame search, with small racks (31 µs for 3 tiles), gains much more. Run the benchmark with `WORDS=words.txt cargo test --release bench_ -- --ignored --nocapture`.
 - The move generator was cross-checked against the Python prototype across 102 positions. Every move, coordinate and score was identical.
-- ENABLE (173k words) builds a 6.5 MB GADDAG in about 1 s. A full 2-ply decision takes about 0.35 s on 4 cores.
+- ENABLE (173k words) builds a 6.5 MB GADDAG in about 1 s. A full 2-ply simulation decision takes 0.13–0.32 s on 4 cores (0.21–0.58 s before the fast move generation).
 
 ## Testing changes (`selfplay`)
 
@@ -157,6 +159,8 @@ Every two games use the same tile sequence with the seats swapped. "±" is 1 sta
 | sim2 with board-aware equity vs without (points SPRT 0,3; stopped at the game limit) | 330 | 173-157-0 | +3.5 points/game (95% CI −0.5 to +7.5); Elo +17 (95% CI +3 to +31); LLR +1.48, no decision but promising |
 | same, confirmation on fresh seeds (seed 141) | 330 | 162-168-0 | −2.1 points/game (95% CI −6.0 to +1.8); Elo −6 (95% CI −21 to +9); no decision. Pooled over both runs (660 games): about +0.7 points/game, so board equity is **not adopted** as the default |
 | sim2 with exchange inference vs without (points SPRT 0,3) | 66 | 34-33-0 | −1.6 points/game (95% CI −5.1 to +1.9); H0 accepted, off by default |
+| sim2 with 20 candidates × 256 samples vs 15 × 128 (same time per game after the speedup; points SPRT 0,3; stopped by time limit) | 290 | 142-145-3 | +0.4 points/game (95% CI −10 to +11, paired); LLR −0.11, no decision; defaults kept |
+| sim2 with 30 candidates × 192 samples vs 15 × 128 (same time; points SPRT 0,3; stopped by time limit) | 258 | 125-132-1 | −1.9 points/game (95% CI −12 to +8, paired); LLR −0.44, no decision; defaults kept |
 
 Leave valuation is worth about 33 points per game, and that result is solid. The trained values are as good as the heuristic but no better on ENABLE.
 
