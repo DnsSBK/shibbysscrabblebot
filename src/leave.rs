@@ -9,9 +9,17 @@
 //! `LeaveModel::default()` is a hand-tuned heuristic. `train-leaves` fits the same
 //! features from self-play (see `train.rs`) and saves them with `save`, and
 //! `--leaves FILE` loads the result.
+//!
+//! **Superleaves.** A linear model cannot see tiles that work together (ERS,
+//! ING, AEINST, ?S). Like Quackle and Macondo, a model can also carry a table
+//! with one learned value per leave (`train-superleaves`). A leave in the table
+//! uses its own value; any other leave falls back to the linear features.
 
 use crate::tiles::*;
+use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::hash::{BuildHasherDefault, Hasher};
+use std::sync::Arc;
 
 pub const MAX_LEAVE: usize = RACK_SIZE - 1;
 const Q: usize = 16;
@@ -29,9 +37,49 @@ pub fn is_vowel(i: usize) -> bool {
     matches!(i, 0 | 4 | 8 | 14 | 20)
 }
 
-#[derive(Clone, Debug)]
+/// Leave key: the sorted tiles, 5 bits each (tile index + 1), so up to 6 tiles fit in 30 bits.
+#[inline]
+pub fn leave_key(leave: &Rack) -> u32 {
+    let mut k = 0u32;
+    for t in 0..27 {
+        for _ in 0..leave.counts[t] {
+            k = (k << 5) | (t as u32 + 1);
+        }
+    }
+    k
+}
+
+/// Multiplicative hash for the u32 leave keys (SipHash is needlessly slow here).
+#[derive(Default)]
+pub struct KeyHasher(u64);
+impl Hasher for KeyHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 ^ b as u64).wrapping_mul(0x100000001B3);
+        }
+    }
+    fn write_u32(&mut self, x: u32) {
+        self.0 = (x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 16;
+    }
+}
+pub type LeaveTable = HashMap<u32, f32, BuildHasherDefault<KeyHasher>>;
+
+#[derive(Clone)]
 pub struct LeaveModel {
     pub w: [f64; N_FEATURES],
+    /// Learned values of individual leaves (superleaves), if any.
+    pub table: Option<Arc<LeaveTable>>,
+    /// Weights of the board features in `defence.rs` (zero = board-blind).
+    pub board: [f64; crate::defence::N_BOARD],
+}
+
+impl std::fmt::Debug for LeaveModel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "LeaveModel {{ w: {:?}, table: {} leaves }}", &self.w[..], self.table.as_ref().map_or(0, |t| t.len()))
+    }
 }
 
 impl Default for LeaveModel {
@@ -65,7 +113,7 @@ impl Default for LeaveModel {
             }
         }
         w[F_QNOU] = -7.0;
-        LeaveModel { w }
+        LeaveModel { w, table: None, board: [0.0; crate::defence::N_BOARD] }
     }
 }
 
@@ -102,6 +150,20 @@ impl LeaveModel {
     /// Value of keeping `leave`, in points.
     #[inline]
     pub fn value(&self, leave: &Rack) -> f64 {
+        if let Some(t) = &self.table {
+            let n = leave.len();
+            if (1..=MAX_LEAVE).contains(&n) {
+                if let Some(&v) = t.get(&leave_key(leave)) {
+                    return v as f64;
+                }
+            }
+        }
+        self.linear(leave)
+    }
+
+    /// Value from the linear features alone (the prior for superleaves).
+    #[inline]
+    pub fn linear(&self, leave: &Rack) -> f64 {
         let w = &self.w;
         let (mut x, mut v, mut c) = (0.0, 0usize, 0usize);
         for t in 0..27 {
@@ -152,6 +214,19 @@ impl LeaveModel {
             }
         }
         let _ = writeln!(s, "qnou {:.3}", self.w[F_QNOU]);
+        if self.board.iter().any(|&x| x != 0.0) {
+            for (name, x) in crate::defence::BOARD_NAMES.iter().zip(&self.board) {
+                let _ = writeln!(s, "board {name} {x:.3}");
+            }
+        }
+        if let Some(t) = &self.table {
+            let _ = writeln!(s, "# superleaves: {} leaves", t.len());
+            let mut rows: Vec<(String, f32)> = t.iter().map(|(&k, &v)| (key_string(k), v)).collect();
+            rows.sort_by(|a, b| a.0.len().cmp(&b.0.len()).then_with(|| a.0.cmp(&b.0)));
+            for (k, v) in rows {
+                let _ = writeln!(s, "leave {k} {v:.2}");
+            }
+        }
         s
     }
 
@@ -181,11 +256,36 @@ impl LeaveModel {
                     m.w[F_BALANCE + v * (MAX_LEAVE + 1) + c] = num(x)?;
                 }
                 ["qnou", x] => m.w[F_QNOU] = num(x)?,
+                ["board", name, x] => {
+                    let i = crate::defence::BOARD_NAMES
+                        .iter()
+                        .position(|n| n == name)
+                        .ok_or(format!("line {}: unknown board feature {name:?}", n + 1))?;
+                    m.board[i] = num(x)?;
+                }
+                ["leave", l, x] => {
+                    let r = Rack::parse(l).map_err(|e| format!("line {}: {e}", n + 1))?;
+                    if r.is_empty() || r.len() > MAX_LEAVE {
+                        return Err(format!("line {}: a leave has 1-{MAX_LEAVE} tiles", n + 1));
+                    }
+                    let v = num(x)? as f32;
+                    Arc::make_mut(m.table.get_or_insert_with(Default::default)).insert(leave_key(&r), v);
+                }
                 _ => return Err(format!("line {}: cannot parse {line:?}", n + 1)),
             }
         }
         Ok(m)
     }
+}
+
+fn key_string(mut k: u32) -> String {
+    let mut s = Vec::new();
+    while k != 0 {
+        s.push(index_char(((k & 31) - 1) as usize));
+        k >>= 5;
+    }
+    s.reverse();
+    s.into_iter().collect()
 }
 
 #[cfg(test)]
@@ -214,5 +314,23 @@ mod tests {
         }
         let back = LeaveModel::load(&m.save()).unwrap();
         assert!(m.w.iter().zip(back.w.iter()).all(|(a, b)| (a - b).abs() < 1e-3));
+    }
+
+    #[test]
+    fn superleaves_override_and_roundtrip() {
+        let mut m = LeaveModel::default();
+        let r = |s: &str| Rack::parse(s).unwrap();
+        // keys are distinct for multisets that differ only in counts
+        assert_ne!(leave_key(&r("A")), leave_key(&r("AA")));
+        assert_eq!(key_string(leave_key(&r("SER?"))), "ERS?");
+        let mut t = LeaveTable::default();
+        t.insert(leave_key(&r("ERS")), 12.5);
+        m.table = Some(Arc::new(t));
+        assert_eq!(m.value(&r("SER")), 12.5);
+        assert_eq!(m.value(&r("ERT")), m.linear(&r("ERT")));
+        assert_eq!(m.value(&r("")), 0.0);
+        let back = LeaveModel::load(&m.save()).unwrap();
+        assert_eq!(back.value(&r("RSE")), 12.5);
+        assert_eq!(back.table.unwrap().len(), 1);
     }
 }

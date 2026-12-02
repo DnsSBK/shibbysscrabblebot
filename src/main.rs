@@ -6,23 +6,30 @@
 //! scrabble-bot <words.txt> moves        --board board.txt --rack AEINRST?
 //! scrabble-bot <words.txt> selfplay     [--games 10] [--a sim2] [--b greedy] [--verbose]
 //! scrabble-bot <words.txt> train-leaves [--games 2000] [--rounds 3] [--out leaves.txt]
+//! scrabble-bot <words.txt> tune         --a sim2 --params w_opp:0.2,w_tail:0.15 [--iters 300]
 //! ```
 
 mod board;
+mod defence;
 mod gaddag;
 mod game;
 mod leave;
+mod endgame;
+mod preendgame;
 mod rng;
 mod strategy;
 mod tiles;
 mod train;
+mod tune;
+mod winprob;
 
 use board::{Board, Move};
 use gaddag::Gaddag;
 use game::{play_game, Player};
 use leave::LeaveModel;
 use std::time::Instant;
-use strategy::{decide, empirical_odds, letter_odds, unseen_pool, Config, LetterOdds, Mode, OppLast};
+use strategy::{decide, empirical_odds, letter_odds, unseen_pool, Config, Knowledge, LetterOdds, Mode, OppAction, OppLast};
+use winprob::WinModel;
 use tiles::{index_char, sq_from_char, Rack, EMPTY};
 
 const USAGE: &str = "\
@@ -34,11 +41,16 @@ commands:
   moves                   list every legal move for --rack on --board (coord word score)
   selfplay                bot --a vs bot --b, alternating who starts
   train-leaves            learn leave values from self-play, write them to --out
+  train-superleaves       learn a value for every common leave (on top of --leaves), write to --out
+  train-board             learn what opening premium squares costs (board features) on top of --leaves, write to --out
+  train-winprob           fit the win-probability model from self-play, write it to --out
+  tune                    SPSA-tune parameters of bot --a by self-play (see --params)
 
 position:
   --rack STR              your rack, '?' = blank
   --board FILE            15 rows of 15 cells: letters = tiles (lowercase = blank), '.' = empty
-  --opp-last \"POS WORD\"   the opponent's last play, already on --board, for rack inference.
+  --opp-last \"POS WORD\"   the opponent's last play, already on --board, for rack inference
+                          (\"-N\" = they exchanged N tiles);
                           8H = across from row 8 col H, H8 = down. Letters that were
                           already on the board before it go in parentheses: \"8D Q(U)IET\"
   --top N                 actions to print (default 15)
@@ -46,7 +58,7 @@ position:
 strategy:
   --plies 0|1|2           0 = score + leave, 1 = + opponent reply, 2 = + my next turn (default 2)
   --leaves FILE           leave values from train-leaves (default: built-in heuristic)
-  --samples N             opponent racks sampled per decision (default 64)
+  --samples N             max opponent racks per decision (default 128; racing stops early)
   --candidates N          actions to simulate (default 15, plus top-3 by score and 2 exchanges)
   --w-next X              weight on my expected next turn (default 1.0)
   --w-opp X               weight on the opponent's expected reply (default 0.5)
@@ -56,17 +68,49 @@ strategy:
   --no-exchanges          never consider exchanging
   --no-infer              ignore the opponent's last play when sampling their rack
   --tau X                 inference softness in points (default 10)
-  --mode weighted|lexi    weighted equity (default) or strict priority order
+  --endgame-ms N          endgame search time when the bag is empty (default 2000)
+  --peg-ms N              pre-endgame solver time with 1-6 tiles in the bag (default 3000)
+  --peg-candidates N      plays the pre-endgame solver evaluates (default 10, + top-3 by score + pass)
+  --no-endgame, --no-peg  turn those solvers off
+  --mode win|weighted|lexi  win probability late in the game (default; equity before --win-bag),
+                          weighted equity throughout, or strict priority order
+  --spread N              your score minus the opponent's before this move (for win%; default 0)
+  --win-bag N             win mode only once the bag has <= N tiles; equity before (default 20)
+  --win-tol X             win% gaps below X are ties, broken by equity (default 0.01)
+  --win-tie-z X           ... as are gaps within X paired standard errors (default 1)
+  --winprob FILE          win-probability model from train-winprob (default: built-in fit)
+  --no-reuse              search every candidate's replies from scratch (same result, slower)
+  --no-race               simulate every candidate for all samples (no early dropping)
+  --race-z X              drop a candidate X standard errors behind the leader (default 3)
+  --sim-ms N              stop simulating after N ms (default: no limit)
   --score-tol X           lexi: keep actions within X points of the best (default 3)
   --opp-tol X             lexi: then within X of the lowest expected reply (default 2)
 
 self-play / training:
   --games N               games (selfplay default 10, train-leaves default 2000)
-  --a TYPE, --b TYPE      greedy | static | sim1 | sim2 (defaults sim2 vs greedy)
+  --a SPEC, --b SPEC      TYPE[+MOD...]: TYPE = greedy | static | sim1 | sim2,
+                          MOD = noend | nopeg | noinfer | xinfer | noexch | weighted | norace |
+                          s<N> (max samples, e.g. s64) | wopp<X> | wtail<X> | wnext<X> |
+                          winbag<N> | wintol<X> | tau<X> | tailfrac<X> | racez<X>
+                          (defaults sim2 vs greedy)
+  --parallel N            games played at once (default: all cores; cores are shared out)
+  --sprt ELO0,ELO1        stop early once a sequential probability ratio test decides
+                          whether a is ELO1 (not ELO0) stronger; --games is the cap (default 2000)
+  --sprt-points M0,M1     the same test on the average points margin per game instead of
+                          wins (decides about 6x sooner for changes meant to score more;
+                          not for win mode, which gives up points to win more often)
+  --sprt-alpha X          SPRT error rates alpha = beta (default 0.05)
   --leaves-b FILE         leave model for bot b (bot a uses --leaves)
+  --winprob-b FILE        win model for bot b (bot a uses --winprob)
   --start N               selfplay: begin at game N of --games (resume an interrupted run)
   --verbose               print every move
+  --params SPEC           tune: name[:start]:c,... where c is the perturbation size; names:
+                          w_opp w_tail w_next tau tail_frac race_z win_tol win_bag
+  --iters N               tune: iterations, 2 games each (default 200)
+  --lr X                  tune: learning rate (default 0.1)
   --rounds N              train-leaves rounds (default 3)
+  --shrink X              train-superleaves: samples the linear prior counts as (default 30)
+  --min-count N           train-superleaves: keep leaves seen at least N times (default 3)
   --lambda X              train-leaves ridge strength towards the prior (default 200)
   --out FILE              train-leaves output (default leaves.txt)
 
@@ -127,14 +171,25 @@ fn main() {
     if let Some(v) = args.value("--seed") { cfg.seed = v; }
     if args.flag("--no-exchanges") { cfg.exchanges = false; }
     if args.flag("--no-infer") { cfg.infer = false; }
+    if let Some(v) = args.value("--endgame-ms") { cfg.endgame_ms = v; }
+    if let Some(v) = args.value("--peg-ms") { cfg.peg_ms = v; }
+    if let Some(v) = args.value("--peg-candidates") { cfg.peg_candidates = v; }
+    if args.flag("--no-endgame") { cfg.endgame_ms = 0; }
+    if args.flag("--no-peg") { cfg.peg_ms = 0; }
+    let parallel: usize = args.value("--parallel").unwrap_or(cfg.threads);
+    let sprt: Option<String> = args.value("--sprt");
+    let sprt_points: Option<String> = args.value("--sprt-points");
+    let sprt_alpha: f64 = args.value("--sprt-alpha").unwrap_or(0.05);
     if cfg.plies > 2 {
         die("--plies must be 0, 1 or 2");
     }
     let score_tol = args.value("--score-tol").unwrap_or(3.0);
     let opp_tol = args.value("--opp-tol").unwrap_or(2.0);
     match args.value::<String>("--mode").as_deref() {
-        None | Some("weighted") => cfg.mode = Mode::Weighted,
+        None => {}
+        Some("weighted") => cfg.mode = Mode::Weighted,
         Some("lexi") | Some("lexicographic") => cfg.mode = Mode::Lexicographic { score_tol, opp_tol },
+        Some("win") | Some("winprob") => cfg.mode = Mode::WinProb,
         Some(m) => die(&format!("unknown mode {m}")),
     }
     let leaves = match args.value::<String>("--leaves") {
@@ -143,6 +198,28 @@ fn main() {
             LeaveModel::load(&text).unwrap_or_else(|e| die(&format!("{path}: {e}")))
         }
         None => LeaveModel::default(),
+    };
+    let win = match args.value::<String>("--winprob") {
+        Some(path) => {
+            let text = std::fs::read_to_string(&path).unwrap_or_else(|e| die(&format!("{path}: {e}")));
+            WinModel::load(&text).unwrap_or_else(|e| die(&format!("{path}: {e}")))
+        }
+        None => WinModel::default(),
+    };
+    let spread: i32 = args.value("--spread").unwrap_or(0);
+    if args.flag("--no-race") { cfg.race = false; }
+    if args.flag("--no-reuse") { cfg.reuse_replies = false; }
+    if let Some(v) = args.value("--race-z") { cfg.race_z = v; }
+    if let Some(v) = args.value("--sim-ms") { cfg.sim_ms = v; }
+    if let Some(v) = args.value("--win-bag") { cfg.win_bag = v; }
+    if let Some(v) = args.value("--win-tol") { cfg.win_tol = v; }
+    if let Some(v) = args.value("--win-tie-z") { cfg.win_tie_z = v; }
+    let win_b = match args.value::<String>("--winprob-b") {
+        Some(path) => {
+            let text = std::fs::read_to_string(&path).unwrap_or_else(|e| die(&format!("{path}: {e}")));
+            WinModel::load(&text).unwrap_or_else(|e| die(&format!("{path}: {e}")))
+        }
+        None => win.clone(),
     };
     let leaves_b = match args.value::<String>("--leaves-b") {
         Some(path) => {
@@ -164,6 +241,11 @@ fn main() {
     let lambda: f64 = args.value("--lambda").unwrap_or(200.0);
     let out: String = args.value("--out").unwrap_or_else(|| "leaves.txt".into());
     let verbose = args.flag("--verbose");
+    let shrink: f64 = args.value("--shrink").unwrap_or(30.0);
+    let min_count: usize = args.value("--min-count").unwrap_or(3);
+    let params_arg: Option<String> = args.value("--params");
+    let iters: usize = args.value("--iters").unwrap_or(200);
+    let lr: f64 = args.value("--lr").unwrap_or(0.1);
 
     let words_path = args.rest.remove(0);
     let command = args.rest.remove(0);
@@ -195,13 +277,15 @@ fn main() {
     match command.as_str() {
         "demo" => {
             let rack = parse_rack(rack_arg.as_deref().unwrap_or("RETAINS"));
-            report(&g, &leaves, &Board::new(), &rack, None, &cfg, top);
+            report(&g, &Knowledge { leaves: &leaves, win: &win, opp_last: None, spread }, &Board::new(), &rack, &cfg, top);
         }
         "analyze" => {
             let board = load_board("analyze");
             let rack = parse_rack(&rack_arg.unwrap_or_else(|| die("analyze needs --rack")));
             let last = opp_last_arg.map(|n| parse_opp_last(&g, &board, &n).unwrap_or_else(|e| die(&e)));
-            report(&g, &leaves, &board, &rack, last.as_ref(), &cfg, top);
+            // an exchange given explicitly is meant to be used
+            let cfg = Config { infer_exchanges: true, ..cfg.clone() };
+            report(&g, &Knowledge { leaves: &leaves, win: &win, opp_last: last.as_ref(), spread }, &board, &rack, &cfg, top);
         }
         "moves" => {
             let board = load_board("moves");
@@ -211,9 +295,59 @@ fn main() {
             }
         }
         "selfplay" => {
-            let a = player(&a_type, &cfg);
-            let b = player(&b_type, &cfg);
-            selfplay(&g, [&leaves, &leaves_b], [&a, &b], start.max(1) - 1, games.unwrap_or(10), cfg.seed, verbose);
+            let parallel = if verbose { 1 } else { parallel.max(1) };
+            // cores are split between concurrent games
+            let inner = Config { threads: (cfg.threads / parallel).max(1), ..cfg.clone() };
+            let a = player(&a_type, &inner);
+            let b = player(&b_type, &inner);
+            if sprt.is_some() && sprt_points.is_some() {
+                die("use --sprt or --sprt-points, not both");
+            }
+            let points = sprt_points.is_some();
+            let sprt = sprt.or(sprt_points).map(|s| {
+                let v: Vec<f64> = s.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                match v.as_slice() {
+                    [e0, e1] if e1 > e0 => Sprt { elo0: *e0, elo1: *e1, alpha: sprt_alpha, beta: sprt_alpha, points },
+                    _ => die("--sprt/--sprt-points need H0,H1 with H1 > H0, e.g. --sprt 0,20 or --sprt-points 0,4"),
+                }
+            });
+            let games = games.unwrap_or(if sprt.is_some() { 2000 } else { 10 });
+            selfplay(&g, [&leaves, &leaves_b], [&win, &win_b], [&a, &b], start.max(1) - 1, games, cfg.seed, verbose, parallel, sprt);
+        }
+        "tune" => {
+            let parallel = parallel.max(1);
+            let inner = Config { threads: (cfg.threads / parallel).max(1), ..cfg.clone() };
+            let base = match player(&a_type, &inner) {
+                Player::Bot(c) => c,
+                Player::Greedy => die("tune needs a bot with parameters, e.g. --a sim2"),
+            };
+            let spec = params_arg.unwrap_or_else(|| die("tune needs --params, e.g. --params w_opp:0.2,w_tail:0.15"));
+            let params = tune::parse_params(&spec, &base).unwrap_or_else(|e| die(&e));
+            let tuned = tune::spsa(&g, &leaves, &win, &base, params, iters, lr, parallel, cfg.seed);
+            println!(
+                "\ntuned (mean of the second half): {}",
+                tuned.iter().map(|p| format!("{} {:.3}", p.name, p.value)).collect::<Vec<_>>().join(", ")
+            );
+            println!(
+                "verify with: selfplay --a {a_type}{} --b {a_type} --sprt-points 0,3",
+                tuned.iter().map(|p| format!("+{}{}", p.name.replace('_', ""), (p.value * 1000.0).round() / 1000.0)).collect::<String>()
+            );
+        }
+        "train-superleaves" => {
+            let model = train::train_superleaves(&g, leaves, games.unwrap_or(100_000), rounds, shrink, min_count, &cfg);
+            std::fs::write(&out, model.save()).unwrap_or_else(|e| die(&format!("{out}: {e}")));
+            eprintln!("wrote {out}");
+        }
+        "train-winprob" => {
+            let model = train::train_winprob(&g, &leaves, games.unwrap_or(4000), &cfg);
+            let out = if out == "leaves.txt" { "winprob.txt".to_string() } else { out };
+            std::fs::write(&out, model.save()).unwrap_or_else(|e| die(&format!("{out}: {e}")));
+            eprintln!("fitted {model:?}; wrote {out}");
+        }
+        "train-board" => {
+            let model = train::train_board(&g, leaves, games.unwrap_or(20_000), rounds, lambda, &cfg);
+            std::fs::write(&out, model.save()).unwrap_or_else(|e| die(&format!("{out}: {e}")));
+            eprintln!("wrote {out}");
         }
         "train-leaves" => {
             let model = train::train(&g, leaves, games.unwrap_or(2000), rounds, lambda, &cfg);
@@ -224,14 +358,43 @@ fn main() {
     }
 }
 
-fn player(kind: &str, cfg: &Config) -> Player {
-    match kind {
-        "greedy" => Player::Greedy,
-        "static" => Player::Bot(Config { plies: 0, ..cfg.clone() }),
-        "sim1" => Player::Bot(Config { plies: 1, ..cfg.clone() }),
-        "sim2" | "sim" => Player::Bot(Config { plies: 2, ..cfg.clone() }),
+/// `TYPE[+MOD...]`: greedy | static | sim1 | sim2, with modifiers
+/// noend (no endgame search), nopeg (no pre-endgame solver), noinfer, noexch.
+fn player(spec: &str, cfg: &Config) -> Player {
+    let mut parts = spec.split('+');
+    let mut c = cfg.clone();
+    match parts.next().unwrap_or("") {
+        "greedy" => return Player::Greedy,
+        "static" => c.plies = 0,
+        "sim1" => c.plies = 1,
+        "sim2" | "sim" => c.plies = 2,
         k => die(&format!("unknown player type {k} (greedy|static|sim1|sim2)")),
     }
+    for m in parts {
+        match m {
+            "noend" => c.endgame_ms = 0,
+            "nopeg" => c.peg_ms = 0,
+            "noinfer" => c.infer = false,
+            "noxinfer" => c.infer_exchanges = false,
+            "xinfer" => c.infer_exchanges = true,
+            "noexch" => c.exchanges = false,
+            "win" => c.mode = Mode::WinProb,
+            "weighted" => c.mode = Mode::Weighted,
+            m if m.starts_with("winbag") && m[6..].parse::<usize>().is_ok() => c.win_bag = m[6..].parse().unwrap(),
+            m if m.starts_with("wintol") && m[6..].parse::<f64>().is_ok() => c.win_tol = m[6..].parse().unwrap(),
+            m if m.starts_with("wopp") && m[4..].parse::<f64>().is_ok() => c.w_opp = m[4..].parse().unwrap(),
+            m if m.starts_with("wtail") && m[5..].parse::<f64>().is_ok() => c.w_tail = m[5..].parse().unwrap(),
+            m if m.starts_with("wnext") && m[5..].parse::<f64>().is_ok() => c.w_next = m[5..].parse().unwrap(),
+            m if m.starts_with("tailfrac") && m[8..].parse::<f64>().is_ok() => c.tail_frac = m[8..].parse().unwrap(),
+            m if m.starts_with("tau") && m[3..].parse::<f64>().is_ok() => c.infer_tau = m[3..].parse().unwrap(),
+            m if m.starts_with("racez") && m[5..].parse::<f64>().is_ok() => c.race_z = m[5..].parse().unwrap(),
+            m if m.starts_with('s') && m[1..].parse::<usize>().is_ok() => c.samples = m[1..].parse().unwrap(),
+            "norace" => c.race = false,
+            "noreuse" => c.reuse_replies = false,
+            _ => die(&format!("unknown player modifier {m} (noend|nopeg|noinfer|noexch|win|weighted|norace|s<N>|wopp<X>|wtail<X>|wnext<X>|winbag<N>|wintol<X>|tau<X>|tailfrac<X>|racez<X>)")),
+        }
+    }
+    Player::Bot(c)
 }
 
 fn parse_rack(s: &str) -> Rack {
@@ -245,7 +408,14 @@ fn parse_rack(s: &str) -> Rack {
 /// Parse "8H Q(U)IET" for a play that is already on `board`; returns the board
 /// before it and the play itself (with its score, recomputed and validated).
 fn parse_opp_last(g: &Gaddag, board: &Board, notation: &str) -> Result<OppLast, String> {
-    let bad = || format!("cannot parse --opp-last {notation:?}; expected e.g. \"8H Q(U)IET\"");
+    let bad = || format!("cannot parse --opp-last {notation:?}; expected e.g. \"8H Q(U)IET\" or \"-5\" (exchanged 5)");
+    if let Some(n) = notation.trim().strip_prefix('-') {
+        let n: usize = n.parse().map_err(|_| bad())?;
+        if !(1..=tiles::RACK_SIZE).contains(&n) {
+            return Err(bad());
+        }
+        return Ok(OppLast { board_before: board.clone(), action: OppAction::Exchange(n) });
+    }
     let mut it = notation.split_whitespace();
     let (coord, word) = (it.next().ok_or_else(bad)?, it.next().ok_or_else(bad)?);
     let horizontal = coord.starts_with(|c: char| c.is_ascii_digit());
@@ -299,7 +469,7 @@ fn parse_opp_last(g: &Gaddag, board: &Board, notation: &str) -> Result<OppLast, 
             t == placed
         })
         .ok_or_else(|| format!("--opp-last {notation:?} is not a legal play on the board before it"))?;
-    Ok(OppLast { board_before: before, mv })
+    Ok(OppLast { board_before: before, action: OppAction::Play(mv) })
 }
 
 fn print_odds(title: &str, mut odds: Vec<LetterOdds>) {
@@ -314,44 +484,47 @@ fn print_odds(title: &str, mut odds: Vec<LetterOdds>) {
     }
 }
 
-fn report(g: &Gaddag, leaves: &LeaveModel, board: &Board, rack: &Rack, last: Option<&OppLast>, cfg: &Config, top: usize) {
+fn report(g: &Gaddag, k: &Knowledge, board: &Board, rack: &Rack, cfg: &Config, top: usize) {
+    let last = k.opp_last;
     println!("{board}");
     println!("Rack: {rack}");
     if let Some(l) = last {
-        println!("Opponent's last play: {} {} for {} (used {})", l.mv.coord(), l.mv.word_string(), l.mv.score, l.mv.used());
+        match &l.action {
+            OppAction::Play(mv) => println!("Opponent's last play: {} {} for {} (used {})", mv.coord(), mv.word_string(), mv.score, mv.used()),
+            OppAction::Exchange(n) => println!("Opponent's last turn: exchanged {n}"),
+        }
     }
     let pool = unseen_pool(board, rack);
     println!("\nUnseen tiles ({}): {pool}", pool.len());
     print_odds("Opponent rack odds, uniform", letter_odds(&pool));
 
     let t = Instant::now();
-    let d = decide(g, leaves, board, rack, last, cfg);
+    let d = decide(g, k, board, rack, cfg);
     if let Some(ess) = d.inference_ess {
         print_odds(
             &format!("Opponent rack odds, inferred from their last play (effective sample size {ess:.0})"),
             empirical_odds(&d.opp_racks),
         );
     }
-    let sim = if cfg.plies == 0 {
-        "static evaluation only".to_string()
+    let sim = if d.phase.starts_with("endgame") || d.phase.starts_with("pre-endgame") || cfg.plies > 0 {
+        d.phase.clone() + if d.exact_opponent_rack && !d.phase.starts_with("endgame") { " (opponent rack known)" } else { "" }
     } else {
-        format!(
-            "simulated {} ply against {} opponent rack{}",
-            cfg.plies,
-            d.opp_racks.len(),
-            if d.exact_opponent_rack { " (exact: bag is empty)" } else { "s" }
-        )
+        "static evaluation only".to_string()
     };
-    println!("\n{} legal moves; {} options {sim} in {:.2?}", d.total_moves, d.evaluations.len(), t.elapsed());
+    println!("\n{} legal moves; {} options; {sim}; {:.2?}", d.total_moves, d.evaluations.len(), t.elapsed());
+    if k.spread != 0 || cfg.mode == Mode::WinProb {
+        println!("Spread before this move: {:+} (win% uses it)", k.spread);
+    }
     println!(
-        "\n{:>3} {:>4} {:<15} {:>5} {:>8} {:>7} {:>8} {:>8} {:>7} {:>7}",
-        "#", "pos", "play", "score", "leave", "next", "opp avg", "opp tail", "P(big)", "equity"
+        "\n{:>3} {:>4} {:<15} {:>5} {:>8} {:>7} {:>8} {:>8} {:>7} {:>6} {:>5} {:>7}",
+        "#", "pos", "play", "score", "leave", "next", "opp avg", "opp tail", "P(big)", "win%", "n", "equity"
     );
     for (i, e) in d.evaluations.iter().take(top).enumerate() {
         let bonus = if e.out_bonus > 0 { format!("  (+{} out)", e.out_bonus) } else { String::new() };
-        let next = if cfg.plies >= 2 { format!("{:.1}", e.next_mean) } else { "-".into() };
+        let next = if cfg.plies >= 2 && e.samples > 0 && !d.phase.contains("endgame") { format!("{:.1}", e.next_mean) } else { "-".into() };
+        let n = if e.pruned { format!("{}x", e.samples) } else { e.samples.to_string() };
         println!(
-            "{:>3} {:>4} {:<15} {:>5} {:>8} {:>7} {:>8.1} {:>8.1} {:>6.1}% {:>7.1}{bonus}",
+            "{:>3} {:>4} {:<15} {:>5} {:>8} {:>7} {:>8.1} {:>8.1} {:>6.1}% {:>5.1}% {:>5} {:>7}{bonus}",
             i + 1,
             e.action.coord(),
             e.action.label(),
@@ -361,8 +534,13 @@ fn report(g: &Gaddag, leaves: &LeaveModel, board: &Board, rack: &Rack, last: Opt
             e.opp_mean,
             e.opp_tail,
             100.0 * e.p_big,
-            e.equity
+            100.0 * e.win,
+            n,
+            format!("{}{:.1}", if e.upper_bound { "<=" } else { "" }, e.equity)
         );
+    }
+    if d.evaluations.iter().any(|e| e.pruned) {
+        println!("(n ending in x: dropped early by racing, statistically worse than the leader)");
     }
     match d.evaluations.first() {
         Some(best) => println!("\nRecommended: {} {} for {}", best.action.coord(), best.action.label(), best.action.score()),
@@ -370,36 +548,163 @@ fn report(g: &Gaddag, leaves: &LeaveModel, board: &Board, rack: &Rack, last: Opt
     }
 }
 
-/// Plays games `first..games` (0-based), so an interrupted run can be resumed with the same seeds.
-fn selfplay(g: &Gaddag, leaves: [&LeaveModel; 2], bots: [&Player; 2], first: usize, games: usize, seed: u64, verbose: bool) {
-    let (na, nb) = (bots[0].name(), bots[1].name());
-    let (mut wins, mut losses, mut ties) = (0, 0, 0);
-    let mut margins = Vec::new();
-    let (mut a_total, mut b_total) = (0i64, 0i64);
-    let t = Instant::now();
-    for i in first..games {
-        // Each tile sequence is played twice with seats swapped, which cancels
-        // most of the luck of the draw.
-        let a_first = i % 2 == 0;
-        let players = if a_first { [bots[0], bots[1]] } else { [bots[1], bots[0]] };
-        let models = if a_first { [leaves[0], leaves[1]] } else { [leaves[1], leaves[0]] };
-        let game_seed = seed.wrapping_add(1000 + (i / 2) as u64);
-        if verbose {
-            println!("\n=== Game {} ({na} is P{}) ===", i + 1, if a_first { 1 } else { 2 });
-        }
-        let r = play_game(g, models, players, game_seed, verbose);
-        let (a, b) = if a_first { (r.scores[0], r.scores[1]) } else { (r.scores[1], r.scores[0]) };
-        a_total += a as i64;
-        b_total += b as i64;
-        margins.push((a - b) as f64);
-        match a.cmp(&b) {
-            std::cmp::Ordering::Greater => wins += 1,
-            std::cmp::Ordering::Less => losses += 1,
-            std::cmp::Ordering::Equal => ties += 1,
-        }
-        println!("game {:>3}: {na} {a:>4}  {nb} {b:>4}  ({:+})  {} turns", i + 1, a - b, r.history.len());
+/// Sequential probability ratio test on paired games (same tiles, seats swapped),
+/// as in Stockfish's fishtest: H0 "A is elo0 stronger" vs H1 "A is elo1 stronger".
+#[derive(Clone, Copy)]
+struct Sprt {
+    elo0: f64,
+    elo1: f64,
+    alpha: f64,
+    beta: f64,
+    /// Test the average points margin per game (elo0/elo1 are then in points).
+    points: bool,
+}
+
+fn elo_to_score(elo: f64) -> f64 {
+    1.0 / (1.0 + 10f64.powf(-elo / 400.0))
+}
+
+fn score_to_elo(s: f64) -> f64 {
+    let s = s.clamp(1e-6, 1.0 - 1e-6);
+    -400.0 * (1.0 / s - 1.0).log10()
+}
+
+impl Sprt {
+    fn bounds(&self) -> (f64, f64) {
+        ((self.beta / (1.0 - self.alpha)).ln(), ((1.0 - self.beta) / self.alpha).ln())
     }
-    let n = games.saturating_sub(first).max(1) as f64;
+
+    /// Log-likelihood ratio from per-pair results: scores in [0, 1] (normal
+    /// approximation of the pentanomial model, as used by fishtest), or with
+    /// `points`, the pair's average margin (a normal model with estimated variance).
+    fn llr(&self, pairs: &[f64]) -> f64 {
+        let n = pairs.len() as f64;
+        if pairs.len() < 2 {
+            return 0.0;
+        }
+        let mean = pairs.iter().sum::<f64>() / n;
+        let var = pairs.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / n;
+        if var <= 0.0 {
+            return 0.0;
+        }
+        let (s0, s1) = if self.points { (self.elo0, self.elo1) } else { (elo_to_score(self.elo0), elo_to_score(self.elo1)) };
+        n * (s1 - s0) * (2.0 * mean - s0 - s1) / (2.0 * var)
+    }
+}
+
+/// Plays games `first..games` (0-based) on `parallel` threads. Game `i` uses the
+/// tile sequence of pair `i / 2`, with seats swapped between the two games of a
+/// pair, so an interrupted run resumes with `--start` and luck largely cancels.
+#[allow(clippy::too_many_arguments)]
+fn selfplay(
+    g: &Gaddag,
+    leaves: [&LeaveModel; 2],
+    win: [&WinModel; 2],
+    bots: [&Player; 2],
+    first: usize,
+    games: usize,
+    seed: u64,
+    verbose: bool,
+    parallel: usize,
+    sprt: Option<Sprt>,
+) {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::mpsc;
+
+    let (na, nb) = (bots[0].name(), bots[1].name());
+    let next = AtomicUsize::new(first);
+    let stop = AtomicBool::new(false);
+    let (tx, rx) = mpsc::channel::<(usize, i32, i32, usize, Vec<game::DecisionLog>)>();
+    let t = Instant::now();
+    if let Some(s) = &sprt {
+        let (lo, hi) = s.bounds();
+        let unit = if s.points { "points/game" } else { "elo" };
+        println!("SPRT: H0 {} vs H1 {} {unit} (alpha=beta={}), stop when LLR <= {lo:.2} or >= {hi:.2}", s.elo0, s.elo1, s.alpha);
+    }
+
+    let (mut wins, mut losses, mut ties) = (0, 0, 0);
+    let mut margins: Vec<f64> = Vec::new();
+    let (mut a_total, mut b_total) = (0i64, 0i64);
+    let mut half: HashMap<usize, (f64, f64)> = HashMap::new();
+    let mut pairs: Vec<f64> = Vec::new();
+    let mut pair_margins: Vec<f64> = Vec::new();
+    let mut verdict: Option<String> = None;
+    let mut a_logs: Vec<game::DecisionLog> = Vec::new();
+
+    std::thread::scope(|scope| {
+        for _ in 0..parallel {
+            let tx = tx.clone();
+            let (next, stop) = (&next, &stop);
+            scope.spawn(move || loop {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                if i >= games {
+                    break;
+                }
+                let a_first = i % 2 == 0;
+                let players = if a_first { [bots[0], bots[1]] } else { [bots[1], bots[0]] };
+                let models = if a_first { [leaves[0], leaves[1]] } else { [leaves[1], leaves[0]] };
+                if verbose {
+                    println!("\n=== Game {} ({} is P{}) ===", i + 1, bots[0].name(), if a_first { 1 } else { 2 });
+                }
+                let wins = if a_first { [win[0], win[1]] } else { [win[1], win[0]] };
+                let r = play_game(g, models, wins, players, seed.wrapping_add(1000 + (i / 2) as u64), verbose);
+                let (a, b) = if a_first { (r.scores[0], r.scores[1]) } else { (r.scores[1], r.scores[0]) };
+                let a_seat = if a_first { 0 } else { 1 };
+                let logs = r.decisions.into_iter().filter(|(p, _)| *p == a_seat).map(|(_, l)| l).collect();
+                if tx.send((i, a, b, r.history.len(), logs)).is_err() {
+                    break;
+                }
+            });
+        }
+        drop(tx);
+
+        for (i, a, b, turns, logs) in rx {
+            if verdict.is_some() {
+                continue; // games already in flight when the test stopped
+            }
+            a_logs.extend(logs);
+            a_total += a as i64;
+            b_total += b as i64;
+            margins.push((a - b) as f64);
+            let score = match a.cmp(&b) {
+                std::cmp::Ordering::Greater => { wins += 1; 1.0 }
+                std::cmp::Ordering::Less => { losses += 1; 0.0 }
+                std::cmp::Ordering::Equal => { ties += 1; 0.5 }
+            };
+            let mut line = format!("game {:>4}: {na} {a:>4}  {nb} {b:>4}  ({:+})  {turns} turns", i + 1, a - b);
+            let margin = (a - b) as f64;
+            match half.remove(&(i / 2)) {
+                Some((other, other_margin)) => {
+                    pairs.push((score + other) / 2.0);
+                    pair_margins.push((margin + other_margin) / 2.0);
+                }
+                None => {
+                    half.insert(i / 2, (score, margin));
+                }
+            }
+            if let Some(s) = &sprt {
+                let llr = s.llr(if s.points { &pair_margins } else { &pairs });
+                let (lo, hi) = s.bounds();
+                line += &format!("   LLR {llr:+.2} [{lo:.2}, {hi:.2}]");
+                let unit = if s.points { "points per game" } else { "Elo" };
+                if llr >= hi {
+                    verdict = Some(format!("H1 accepted: {na} is at least ~{} {unit} stronger than {nb}", s.elo1));
+                } else if llr <= lo {
+                    verdict = Some(format!("H0 accepted: {na} is not ~{} {unit} stronger than {nb}", s.elo1));
+                }
+                if verdict.is_some() {
+                    stop.store(true, Ordering::Relaxed);
+                }
+            }
+            println!("{line}");
+        }
+    });
+
+    let n = margins.len().max(1) as f64;
     let mean = margins.iter().sum::<f64>() / n;
     let sd = (margins.iter().map(|m| (m - mean).powi(2)).sum::<f64>() / (n - 1.0).max(1.0)).sqrt();
     println!(
@@ -409,4 +714,79 @@ fn selfplay(g: &Gaddag, leaves: [&LeaveModel; 2], bots: [&Player; 2], first: usi
         sd / n.sqrt(),
         t.elapsed()
     );
+    if !pairs.is_empty() {
+        let np = pairs.len() as f64;
+        let pm = pairs.iter().sum::<f64>() / np;
+        let pse = (pairs.iter().map(|x| (x - pm).powi(2)).sum::<f64>() / np).sqrt() / np.sqrt();
+        println!(
+            "score {:.1}% over {} pairs -> Elo {:+.0} (95% CI {:+.0} to {:+.0})",
+            100.0 * pm,
+            pairs.len(),
+            score_to_elo(pm),
+            score_to_elo(pm - 1.96 * pse),
+            score_to_elo(pm + 1.96 * pse)
+        );
+    }
+    if pair_margins.len() >= 2 {
+        let np = pair_margins.len() as f64;
+        let m = pair_margins.iter().sum::<f64>() / np;
+        let se = (pair_margins.iter().map(|x| (x - m).powi(2)).sum::<f64>() / (np - 1.0)).sqrt() / np.sqrt();
+        println!("paired margin {m:+.1} points/game (95% CI {:+.1} to {:+.1})", m - 1.96 * se, m + 1.96 * se);
+    }
+    print_disagreements(&na, &a_logs);
+    match (sprt, verdict) {
+        (_, Some(v)) => println!("SPRT: {v}"),
+        (Some(_), None) => println!("SPRT: no decision within {games} games"),
+        _ => {}
+    }
+}
+
+/// Where a win-mode bot chose differently from weighted equity, by game phase
+/// and score gap: how often, the equity it gave up and the win% it thought it gained.
+fn print_disagreements(name: &str, logs: &[game::DecisionLog]) {
+    if !logs.iter().any(|l| l.disagreement.is_some()) {
+        return;
+    }
+    let bag_bucket = |b: usize| match b {
+        0 => 0,
+        1..=6 => 1,
+        7..=20 => 2,
+        21..=50 => 3,
+        _ => 4,
+    };
+    let gap_bucket = |s: i32| match s.abs() {
+        0..=24 => 0,
+        25..=74 => 1,
+        _ => 2,
+    };
+    let bag_names = ["bag 0", "bag 1-6", "bag 7-20", "bag 21-50", "bag 51+"];
+    let gap_names = ["|spread| <25", "|spread| 25-74", "|spread| 75+"];
+    // (decisions, disagreements, equity cost sum, win gain sum)
+    let mut t = [[(0usize, 0usize, 0.0f64, 0.0f64); 3]; 5];
+    for l in logs {
+        let c = &mut t[bag_bucket(l.bag)][gap_bucket(l.spread)];
+        c.0 += 1;
+        if let Some(d) = &l.disagreement {
+            c.1 += 1;
+            c.2 += d.equity_cost;
+            c.3 += d.win_gain;
+        }
+    }
+    println!("\n{name}: decisions where win% and weighted equity chose differently");
+    println!("  {:<10} {:<15} {:>9} {:>9} {:>14} {:>12}", "phase", "score gap", "decisions", "differ", "equity cost", "win% gain");
+    for (bi, row) in t.iter().enumerate() {
+        for (gi, &(n, k, cost, gain)) in row.iter().enumerate() {
+            if n == 0 {
+                continue;
+            }
+            let (c, w) = if k > 0 { (cost / k as f64, 100.0 * gain / k as f64) } else { (0.0, 0.0) };
+            println!(
+                "  {:<10} {:<15} {:>9} {:>8.1}% {:>14.2} {:>11.2}%",
+                bag_names[bi], gap_names[gi], n, 100.0 * k as f64 / n as f64, c, w
+            );
+        }
+    }
+    let k = logs.iter().filter(|l| l.disagreement.is_some()).count();
+    let cost: f64 = logs.iter().filter_map(|l| l.disagreement.as_ref()).map(|d| d.equity_cost).sum();
+    println!("  total: {k} of {} decisions differ; {:.2} equity given up per game-decision on average", logs.len(), cost / logs.len() as f64);
 }
