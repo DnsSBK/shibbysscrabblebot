@@ -52,8 +52,8 @@ $B words.txt analyze ... --opp-last "-5"        # the opponent exchanged 5
    | priority | term | weight |
    |---|---|---|
    | 1 — your points | score + your expected next turn, score + leave (`next`) | 1, `--w-next` 1 |
-   | 2 — opponent's score | their expected reply (`opp avg`) | `--w-opp` 0.5 |
-   | 3 — their big plays | mean of their worst 10% of replies above their average (`opp tail`); `P(big)` = chance of 50+ | `--w-tail` 0.25 |
+   | 2 — opponent's score | their expected reply (`opp avg`) | `--w-opp` 0.75 |
+   | 3 — their big plays | mean of their worst 10% of replies above their average (`opp tail`); `P(big)` = chance of 50+ | `--w-tail` 0.1 |
 
    With 20 or fewer tiles in the bag the bot ranks by **win probability** instead (the default `--mode win`, see below). `--mode weighted` uses this table all game, and `--mode lexi` applies the priorities strictly in order instead of weighting them. It keeps actions within 3 points of the best on priority 1, then those within 2 of the lowest `opp avg`, then picks the smallest tail. `--plies 0` uses static equity only and `--plies 1` stops after the opponent's reply.
 
@@ -139,7 +139,9 @@ Modelled on Stockfish's fishtest:
 
 Self-play games are mostly tile luck: a pair of games has a margin standard deviation of about 65 points, so 330 games only resolve effects of about ±10 points per game. Most changes worth making are smaller than that. These two commands compare *decisions* instead of games:
 
-- **Reference search:** both commands score options with a deeper search. It plays each option out for 4 turns (me, opponent, me, opponent) by score + leave, with the opponent's rack and the bag drawn from the unseen tiles. The result is the points spread plus my last leave minus the opponent's.
+- **Reference search:** both commands score options with a deeper search. Each option is played out by score + leave, with the opponent's rack drawn from the bot's own inferred racks (`--ref-uniform` draws it from the unseen tiles instead).
+  - **`screen`:** plays to the end of the game and scores the final spread.
+  - **`audit`:** compares 28 options per position, so it stops after 4 turns (me, opponent, me, opponent) and scores the spread plus my last leave minus the opponent's (`--ref-plies N`; 0 = to the end).
 - **`audit --a SPEC --games N`:**
   - Plays N self-play games and keeps every decision with 7+ tiles in the bag.
   - For each one, the reference picks its favourite of 25 plays, 3 exchanges and the bot's pick, using 250 racks.
@@ -151,14 +153,16 @@ Self-play games are mostly tile luck: a pair of games has a margin standard devi
   - Win mode (bag ≤ 20) is still judged on points.
   - Treat a screen as a filter for what to test in games, not as a replacement for games.
 
-**Audit of the default bot** (`sim2`, 20 games, 379 decisions):
+The results below that use the 4-turn, uniform-rack reference were the first version, before the calibration further down.
+
+**Audit of the default bot** (`sim2` with the old weights, opponent 0.5 and big plays 0.25; 20 games, 379 decisions):
 - It loses 0.75 ± 0.11 points per decision to the reference, about 7 points per game, and agrees with it on 59% of decisions.
 - The loss is spread evenly over the game: 0.77 with 50+ tiles in the bag, 0.54 for 30–49, 0.81 for 21–29, 0.93 for 7–20.
 - **Candidates are not the problem:** the reference's favourite was missing from the bot's candidate list in only 10 decisions, which cost nothing on average.
 - **Ranking is:** 145 decisions (17% of them over 5 points) had the favourite simulated but ranked lower.
 - **Neither direction dominates:** the bot scored too little for its leave about as often as it cashed too many points.
 
-**Screens against the default** (same 379 decisions, 500 racks per comparison):
+**First screens against the default** (4-turn uniform reference, same 379 decisions, 500 racks per comparison):
 
 | B | decisions changed | points per game by the reference |
 |---|---|---|
@@ -185,6 +189,38 @@ Two things stand out:
   - the bot's discounted opponent term may be compensating for an upward bias in its own reply estimate, which the reference doesn't share.
 - **Lesson:** a screen ranks changes cheaply, but its point estimates need calibrating against games. The static control went the other way: the screen gave −7.2 where games gave −13.5.
 - **What the audit does establish:** candidate generation is not where points are lost. Any further gain has to come from ranking the candidates the bot already simulates.
+
+**Calibrating the reference.** The same screens were re-run under two other references and compared with the games:
+
+| reference | `wopp0.75+wtail0.1+s256` | `static` |
+|---|---|---|
+| 4 turns, uniform racks (the first version) | about +4.5 | −7.2 ± 1.7 |
+| 4 turns, inferred racks | +2.9 ± 1.0 | −9.4 ± 1.8 |
+| to the end of the game, inferred racks (300 racks) | **+1.0 ± 1.4** | **−9.7 ± 2.1** |
+| games | −0.7 ± 2.5 | about −13.5 (whole game, not only the midgame) |
+
+The bias came from the uniform racks and from the 4-turn horizon with leave values. Playing to the end with inferred racks agrees with the games, so it is now `screen`'s default.
+
+**Screens with the calibrated reference** (to the end, inferred racks, 300 racks per comparison, same 379 decisions):
+
+| B (A = `sim2` with the old weights) | decisions changed | points per game |
+|---|---|---|
+| `sim2+s256` | 25.1% | +0.5 ± 1.3 |
+| `sim2+wnext0.8` | 11.1% | +0.0 ± 0.8 |
+| `sim2+racez4` | 0.3% | −0.2 ± 0.2 |
+| `sim2+tau15` | 14.2% | −1.3 ± 1.0 |
+| `sim2+tau7` | 14.2% | +0.0 ± 1.1 |
+| `sim2+wopp1+wtail0` | 19.3% | +2.6 ± 1.2 |
+| `sim2+wopp1+wtail0.1` | 17.2% | +3.0 ± 1.2 |
+| `sim2+wopp0.9+wtail0.05` | 16.6% | +2.4 ± 1.1 |
+| `sim2+wopp0.75+wtail0.1` | 12.7% | +2.6 ± 1.0 |
+
+**Only the opponent weights matter.** More samples, the next-turn weight, the race margin and the inference softness all screen flat.
+
+**New default: opponent weight 0.75 and big-play weight 0.1** (were 0.5 and 0.25).
+- This is the smallest change that gets the gain, and it keeps the priority order: my points 1 > the opponent's points 0.75 > big plays 0.1.
+- In games, `sim2+wopp0.75+wtail0.1` vs the old default gave +1.9 ± 3.0 points per game (491 games, seed 171, 252-238-1).
+- Pooled with the screen and the earlier long run, the evidence is about +2.1 ± 0.9 points per game.
 
 ## Self-play results (ENABLE)
 
@@ -213,6 +249,7 @@ Every two games use the same tile sequence with the seats swapped. "±" is 1 sta
 | sim2 with 20 candidates × 256 samples vs 15 × 128 (same time per game after the speedup; points SPRT 0,3; stopped by time limit) | 290 | 142-145-3 | +0.4 points/game (95% CI −10 to +11, paired); LLR −0.11, no decision; defaults kept |
 | sim2 with 30 candidates × 192 samples vs 15 × 128 (same time; points SPRT 0,3; stopped by time limit) | 258 | 125-132-1 | −1.9 points/game (95% CI −12 to +8, paired); LLR −0.44, no decision; defaults kept |
 | sim2 with `wopp0.75+wtail0.1+s256` (the best screen) vs sim2 (two runs of fixed games, pooled, seed 171) | 976 | 250-232 pairs | −0.7 points/game (95% CI −5.6 to +4.1, paired); not adopted |
+| sim2 with `wopp0.75+wtail0.1` vs sim2 (old weights 0.5 / 0.25; fixed games, stopped by time limit, seed 181) | 491 | 252-238-1 | +1.9 points/game (95% CI −4.0 to +7.8, paired); with the calibrated screen (+2.6 ± 1.0), **adopted as the default** |
 
 Leave valuation is worth about 33 points per game, and that result is solid. The trained values are as good as the heuristic but no better on ENABLE.
 

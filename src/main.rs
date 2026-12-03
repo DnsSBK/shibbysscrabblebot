@@ -67,8 +67,8 @@ strategy:
   --samples N             max opponent racks per decision (default 128; racing stops early)
   --candidates N          actions to simulate (default 15, plus top-3 by score and 2 exchanges)
   --w-next X              weight on my expected next turn (default 1.0)
-  --w-opp X               weight on the opponent's expected reply (default 0.5)
-  --w-tail X              weight on the opponent's big-play tail (default 0.25)
+  --w-opp X               weight on the opponent's expected reply (default 0.75)
+  --w-tail X              weight on the opponent's big-play tail (default 0.1)
   --tail-frac X           worst fraction of racks in the tail (default 0.1)
   --big N                 reply score counted as a big play (default 50)
   --no-exchanges          never consider exchanging
