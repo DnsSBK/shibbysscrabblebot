@@ -31,7 +31,10 @@ use crate::winprob::WinModel;
 
 pub struct RefConfig {
     /// Turns played out, including the option itself (even, so both sides move equally often).
+    /// 0 = play to the end of the game and score the final spread (no leave values).
     pub plies: usize,
+    /// Draw the opponent's rack from the bot's inferred racks instead of uniformly.
+    pub infer: bool,
     /// Plays the reference considers (best by score + leave), plus the bots' picks and 3 exchanges.
     pub candidates: usize,
     /// Racks used to choose the reference's favourite.
@@ -64,6 +67,10 @@ fn rollout(g: &Gaddag, leaves: &LeaveModel, board: &Board, an0: &Analysis, my_ra
     let mut last_leave = [0.0f64; 2];
     let mut board = board.clone();
     let mut an: Option<Analysis> = None; // None = an0 still applies
+    let full = plies == 0;
+    let mut scoreless = 0;
+    // with the bag empty, kept tiles count against you; when the game ends unfinished, so do racks
+    let finish = |v: f64, racks: &[Rack; 2]| v - racks[0].value() as f64 + racks[1].value() as f64;
 
     // ply 0: the option
     match action {
@@ -71,7 +78,7 @@ fn rollout(g: &Gaddag, leaves: &LeaveModel, board: &Board, an0: &Analysis, my_ra
             racks[0] = racks[0].minus(&m.used());
             v += m.score as f64;
             let after = board.with_move(m);
-            if plies > 1 {
+            if full || plies > 1 {
                 an = Some(an0.after(&after, g, m));
             }
             board = after;
@@ -83,6 +90,7 @@ fn rollout(g: &Gaddag, leaves: &LeaveModel, board: &Board, an0: &Analysis, my_ra
             }
         }
         Action::Exchange(r) => {
+            scoreless = 1;
             racks[0] = racks[0].minus(r);
             let leave = racks[0];
             draw(&mut racks[0], &mut bag);
@@ -90,10 +98,14 @@ fn rollout(g: &Gaddag, leaves: &LeaveModel, board: &Board, an0: &Analysis, my_ra
             Rng::new(seed).shuffle(&mut bag);
             last_leave[0] = leaves.term(&leave, bag.len());
         }
-        Action::Pass => last_leave[0] = leaves.term(&racks[0], bag.len()),
+        Action::Pass => {
+            scoreless = 1;
+            last_leave[0] = leaves.term(&racks[0], bag.len());
+        }
     }
 
-    for ply in 1..plies {
+    let mut ply = 1;
+    while if full { ply < 100 } else { ply < plies } {
         let p = ply % 2;
         let sign = if p == 0 { 1.0 } else { -1.0 };
         let n = racks[p].len();
@@ -101,12 +113,19 @@ fn rollout(g: &Gaddag, leaves: &LeaveModel, board: &Board, an0: &Analysis, my_ra
         let cur = an.as_ref().unwrap_or(an0);
         let best = best_by(g, cur, &racks[p], score_plus_leave(|l| leaves.term(l, bl.saturating_sub(n - l.len()))));
         match best {
-            None => last_leave[p] = leaves.term(&racks[p], bl),
+            None => {
+                last_leave[p] = leaves.term(&racks[p], bl);
+                scoreless += 1;
+                if full && scoreless >= if bag.is_empty() { 2 } else { 6 } {
+                    return finish(v, &racks);
+                }
+            }
             Some((m, _)) => {
+                scoreless = 0;
                 racks[p] = racks[p].minus(&m.used());
                 v += sign * m.score as f64;
                 let after = board.with_move(&m);
-                if ply + 1 < plies {
+                if full || ply + 1 < plies {
                     an = Some(cur.after(&after, g, &m));
                 }
                 board = after;
@@ -118,26 +137,44 @@ fn rollout(g: &Gaddag, leaves: &LeaveModel, board: &Board, an0: &Analysis, my_ra
                 }
             }
         }
+        ply += 1;
+    }
+    if full {
+        return finish(v, &racks);
     }
     v + last_leave[0] - last_leave[1]
 }
 
 /// Per-sample rollout values of each action, all on the same `n` orderings of the unseen tiles.
 #[allow(clippy::too_many_arguments)]
-fn evaluate(g: &Gaddag, leaves: &LeaveModel, board: &Board, an0: &Analysis, rack: &Rack, actions: &[Action], n: usize, plies: usize, seed: u64) -> Vec<Vec<f64>> {
-    let pool = unseen_pool(board, rack).tiles();
+fn evaluate(g: &Gaddag, leaves: &LeaveModel, board: &Board, an0: &Analysis, rack: &Rack, actions: &[Action], n: usize, plies: usize, opp: &[Rack], seed: u64) -> Vec<Vec<f64>> {
+    let pool = unseen_pool(board, rack);
     let mut rng = Rng::new(seed);
     let orders: Vec<Vec<usize>> = (0..n)
-        .map(|_| {
-            let mut o = pool.clone();
-            rng.shuffle(&mut o);
-            o
+        .map(|i| {
+            // the opponent's rack is the last 7 tiles of the order
+            if opp.is_empty() {
+                let mut o = pool.tiles();
+                rng.shuffle(&mut o);
+                o
+            } else {
+                let r = opp[(i + rng.below(opp.len())) % opp.len()];
+                let mut o = pool.minus(&r).tiles();
+                rng.shuffle(&mut o);
+                o.extend(r.tiles());
+                o
+            }
         })
         .collect();
     actions
         .iter()
         .map(|a| orders.iter().enumerate().map(|(i, o)| rollout(g, leaves, board, an0, rack, a, o, plies, seed ^ (i as u64 + 1))).collect())
         .collect()
+}
+
+fn describe(rc: &RefConfig) -> String {
+    let depth = if rc.plies == 0 { "play-to-the-end".to_string() } else { format!("{}-ply score+leave", rc.plies) };
+    format!("{depth} rollouts, {} opponent racks", if rc.infer { "inferred" } else { "uniform" })
 }
 
 fn mean(v: &[f64]) -> f64 {
@@ -192,12 +229,13 @@ pub fn collect_positions(g: &Gaddag, leaves: &LeaveModel, win: &WinModel, player
     per_game.into_iter().flatten().collect()
 }
 
-fn pick(g: &Gaddag, leaves: &LeaveModel, win: &WinModel, pos: &Position, cfg: &Config, seed: u64) -> (Action, Vec<Action>) {
+/// The bot's pick, the actions it simulated, and the opponent racks it used.
+fn pick(g: &Gaddag, leaves: &LeaveModel, win: &WinModel, pos: &Position, cfg: &Config, seed: u64) -> (Action, Vec<Action>, Vec<Rack>) {
     let k = Knowledge { leaves, win, opp_last: pos.opp_last.as_ref(), spread: pos.spread };
     let cfg = Config { threads: 1, seed, ..cfg.clone() };
     let d = decide(g, &k, &pos.board, &pos.rack, &cfg);
     let considered: Vec<Action> = d.evaluations.iter().map(|e| e.action.clone()).collect();
-    (considered.first().cloned().unwrap_or(Action::Pass), considered)
+    (considered.first().cloned().unwrap_or(Action::Pass), considered, d.opp_racks)
 }
 
 struct Audited {
@@ -245,16 +283,17 @@ pub fn audit(g: &Gaddag, leaves: &LeaveModel, win: &WinModel, bot: &Config, rc: 
     let rows: Vec<Audited> = par_map(&idx, threads, |&i| {
         let pos = &positions[i];
         let s = seed ^ (i as u64).wrapping_mul(0x9E37_79B9);
-        let (pick_a, considered) = pick(g, leaves, win, pos, bot, s);
+        let (pick_a, considered, racks) = pick(g, leaves, win, pos, bot, s);
+        let opp: &[Rack] = if rc.infer { &racks } else { &[] };
         let an0 = Analysis::new(&pos.board, g);
         let cands = ref_candidates(g, leaves, &an0, &pos.rack, pos.bag, rc.candidates, std::slice::from_ref(&pick_a));
-        let sel = evaluate(g, leaves, &pos.board, &an0, &pos.rack, &cands, rc.select, rc.plies, s ^ 1);
+        let sel = evaluate(g, leaves, &pos.board, &an0, &pos.rack, &cands, rc.select, rc.plies, opp, s ^ 1);
         let bi = (0..cands.len()).max_by(|&a, &b| mean(&sel[a]).total_cmp(&mean(&sel[b]))).unwrap();
         let best = cands[bi].clone();
         let (loss, se) = if best == pick_a {
             (0.0, 0.0)
         } else {
-            let est = evaluate(g, leaves, &pos.board, &an0, &pos.rack, &[best.clone(), pick_a.clone()], rc.estimate, rc.plies, s ^ 2);
+            let est = evaluate(g, leaves, &pos.board, &an0, &pos.rack, &[best.clone(), pick_a.clone()], rc.estimate, rc.plies, opp, s ^ 2);
             paired(&est[0], &est[1])
         };
         let k = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
@@ -278,9 +317,9 @@ pub fn audit(g: &Gaddag, leaves: &LeaveModel, win: &WinModel, bot: &Config, rc: 
     let per_game = rows.len() as f64 / games.max(1) as f64;
     let total: f64 = rows.iter().map(|r| r.loss).sum();
     println!(
-        "\n{} midgame positions from {games} games ({per_game:.1} per game). Reference: {}-ply score+leave rollouts, {} options, {} racks to choose, {} fresh racks to estimate.",
+        "\n{} midgame positions from {games} games ({per_game:.1} per game). Reference: {}, {} options, {} racks to choose, {} fresh racks to estimate.",
         rows.len(),
-        rc.plies,
+        describe(rc),
         rc.candidates,
         rc.select,
         rc.estimate
@@ -342,13 +381,14 @@ pub fn screen(g: &Gaddag, leaves: [&LeaveModel; 2], win: [&WinModel; 2], bots: [
     let rows: Vec<Option<(usize, f64, f64)>> = par_map(&idx, threads, |&i| {
         let pos = &positions[i];
         let s = seed ^ (i as u64).wrapping_mul(0x9E37_79B9);
-        let (a, _) = pick(g, leaves[0], win[0], pos, bots[0], s);
-        let (b, _) = pick(g, leaves[1], win[1], pos, bots[1], s);
+        let (a, _, racks) = pick(g, leaves[0], win[0], pos, bots[0], s);
+        let (b, _, _) = pick(g, leaves[1], win[1], pos, bots[1], s);
+        let opp: &[Rack] = if rc.infer { &racks } else { &[] };
         if a == b {
             return None;
         }
         let an0 = Analysis::new(&pos.board, g);
-        let est = evaluate(g, leaves[0], &pos.board, &an0, &pos.rack, &[b, a], rc.estimate, rc.plies, s ^ 2);
+        let est = evaluate(g, leaves[0], &pos.board, &an0, &pos.rack, &[b, a], rc.estimate, rc.plies, opp, s ^ 2);
         let (d, se) = paired(&est[0], &est[1]);
         Some((pos.bag, d, se))
     });
@@ -361,7 +401,7 @@ pub fn screen(g: &Gaddag, leaves: [&LeaveModel; 2], win: [&WinModel; 2], bots: [
     let var = (changed.iter().map(|r| (r.1 - m).powi(2)).sum::<f64>() + (n - k) * m * m) / (n - 1.0).max(1.0);
     let se = (var / n).sqrt();
     let per_game = n / games.max(1) as f64 / 2.0;
-    println!("\n{} vs {} on {} midgame positions ({}-ply reference, {} racks per comparison)", names[1], names[0], positions.len(), rc.plies, rc.estimate);
+    println!("\n{} vs {} on {} midgame positions ({} reference, {} racks per comparison)", names[1], names[0], positions.len(), describe(rc), rc.estimate);
     println!("decisions changed: {} ({:.1}%)", changed.len(), 100.0 * k / n.max(1.0));
     if k > 0.0 {
         let wins = changed.iter().filter(|r| r.1 > 0.0).count();

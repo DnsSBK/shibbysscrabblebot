@@ -48,7 +48,8 @@ commands:
   audit                   where bot --a loses points: its midgame decisions in --games self-play
                           games against a deeper reference search (see --ref-*)
   screen                  how often bot --b decides differently from --a on those positions, and
-                          what the changes are worth by the reference (a quick test before selfplay)
+                          what the changes are worth by the reference (a quick test before selfplay);
+                          --b may list several specs, comma-separated
   tune                    SPSA-tune parameters of bot --a by self-play (see --params)
 
 position:
@@ -92,7 +93,9 @@ strategy:
   --opp-tol X             lexi: then within X of the lowest expected reply (default 2)
 
 audit / screen:
-  --ref-plies N           turns the reference plays out, the option included (default 4)
+  --ref-plies N           turns the reference plays out, the option included (default 4;
+                          0 = to the end of the game, scoring the final spread)
+  --ref-infer             draw the opponent's rack from the bot's inference, not uniformly
   --ref-cands N           plays the reference considers, plus 3 exchanges and the bots' picks (default 25)
   --ref-select N          racks the reference uses to pick its favourite (default 200)
   --ref-estimate N        fresh racks to compare the favourite with the bot's pick (default 400)
@@ -261,6 +264,7 @@ fn main() {
     let lr: f64 = args.value("--lr").unwrap_or(0.1);
     let rc = audit::RefConfig {
         plies: args.value("--ref-plies").unwrap_or(4),
+        infer: args.flag("--ref-infer"),
         candidates: args.value("--ref-cands").unwrap_or(25),
         select: args.value("--ref-select").unwrap_or(200),
         estimate: args.value("--ref-estimate").unwrap_or(400),
@@ -349,8 +353,11 @@ fn main() {
                 if !args_had_b {
                     die("screen needs --b, the configuration to compare with --a");
                 }
-                let b = player(&b_type, &cfg);
-                audit::screen(&g, [&leaves, &leaves_b], [&win, &win_b], [&bot(&a), &bot(&b)], [&a.name(), &b.name()], &rc, &positions, games, cfg.threads, cfg.seed);
+                // several comma-separated --b specs are screened on the same positions
+                for spec in b_type.split(',') {
+                    let b = player(spec, &cfg);
+                    audit::screen(&g, [&leaves, &leaves_b], [&win, &win_b], [&bot(&a), &bot(&b)], [&a.name(), &b.name()], &rc, &positions, games, cfg.threads, cfg.seed);
+                }
             }
             eprintln!("done in {:.0?}", t.elapsed());
         }
