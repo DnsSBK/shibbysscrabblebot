@@ -93,9 +93,10 @@ strategy:
   --opp-tol X             lexi: then within X of the lowest expected reply (default 2)
 
 audit / screen:
-  --ref-plies N           turns the reference plays out, the option included (default 4;
-                          0 = to the end of the game, scoring the final spread)
-  --ref-infer             draw the opponent's rack from the bot's inference, not uniformly
+  --ref-plies N           turns the reference plays out, the option included, scored as spread +
+                          leaves; 0 = to the end of the game, scoring the final spread
+                          (default: 0 for screen, 4 for audit)
+  --ref-uniform           draw the opponent's rack uniformly, not from the bot's inference
   --ref-cands N           plays the reference considers, plus 3 exchanges and the bots' picks (default 25)
   --ref-select N          racks the reference uses to pick its favourite (default 200)
   --ref-estimate N        fresh racks to compare the favourite with the bot's pick (default 400)
@@ -262,9 +263,10 @@ fn main() {
     let params_arg: Option<String> = args.value("--params");
     let iters: usize = args.value("--iters").unwrap_or(200);
     let lr: f64 = args.value("--lr").unwrap_or(0.1);
-    let rc = audit::RefConfig {
-        plies: args.value("--ref-plies").unwrap_or(4),
-        infer: args.flag("--ref-infer"),
+    let ref_plies: Option<usize> = args.value("--ref-plies");
+    let mut rc = audit::RefConfig {
+        plies: ref_plies.unwrap_or(4),
+        infer: !args.flag("--ref-uniform"),
         candidates: args.value("--ref-cands").unwrap_or(25),
         select: args.value("--ref-select").unwrap_or(200),
         estimate: args.value("--ref-estimate").unwrap_or(400),
@@ -272,6 +274,10 @@ fn main() {
 
     let words_path = args.rest.remove(0);
     let command = args.rest.remove(0);
+    if command == "screen" && ref_plies.is_none() {
+        // screen compares only 2 options per position, so it can afford to play to the end
+        rc.plies = 0;
+    }
     if let Some(extra) = args.rest.first() {
         die(&format!("unexpected argument {extra}"));
     }
