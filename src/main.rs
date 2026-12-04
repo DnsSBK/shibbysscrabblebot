@@ -71,6 +71,10 @@ strategy:
   --w-tail X              weight on the opponent's big-play tail (default 0.1)
   --tail-frac X           worst fraction of racks in the tail (default 0.1)
   --big N                 reply score counted as a big play (default 50)
+  --plan                  score-aware weights: weigh the opponent more when ahead (w_opp + 0.25·lead,
+                          w_tail + 0.15·lead) and reward my own big-play chances when behind
+                          (0.25·behind·(best 10% of my next turns − my average)); lead in [-1, 1]
+                          compares --spread with how much the game can still swing
   --no-exchanges          never consider exchanging
   --no-infer              ignore the opponent's last play when sampling their rack
   --tau X                 inference softness in points (default 10)
@@ -106,7 +110,9 @@ self-play / training:
   --a SPEC, --b SPEC      TYPE[+MOD...]: TYPE = greedy | static | sim1 | sim2,
                           MOD = noend | nopeg | noinfer | xinfer | noexch | weighted | norace |
                           s<N> (max samples, e.g. s64) | c<N> (candidates) | wopp<X> | wtail<X> | wnext<X> |
-                          winbag<N> | wintol<X> | tau<X> | tailfrac<X> | racez<X>
+                          winbag<N> | wintol<X> | tau<X> | tailfrac<X> | racez<X> |
+                          plan (score-aware weights: defend when ahead, chase big plays when behind;
+                          planopp<X> | plantail<X> | planup<X> set its parts)
                           (defaults sim2 vs greedy)
   --parallel N            games played at once (default: all cores; cores are shared out)
   --sprt ELO0,ELO1        stop early once a sequential probability ratio test decides
@@ -121,6 +127,7 @@ self-play / training:
   --verbose               print every move
   --params SPEC           tune: name[:start]:c,... where c is the perturbation size; names:
                           w_opp w_tail w_next tau tail_frac race_z win_tol win_bag
+                          plan_opp plan_tail plan_up
   --iters N               tune: iterations, 2 games each (default 200)
   --lr X                  tune: learning rate (default 0.1)
   --rounds N              train-leaves rounds (default 3)
@@ -184,6 +191,7 @@ fn main() {
     if let Some(v) = args.value("--tau") { cfg.infer_tau = v; }
     if let Some(v) = args.value("--threads") { cfg.threads = v; }
     if let Some(v) = args.value("--seed") { cfg.seed = v; }
+    if args.flag("--plan") { (cfg.plan_opp, cfg.plan_tail, cfg.plan_up) = (0.25, 0.15, 0.25); }
     if args.flag("--no-exchanges") { cfg.exchanges = false; }
     if args.flag("--no-infer") { cfg.infer = false; }
     if let Some(v) = args.value("--endgame-ms") { cfg.endgame_ms = v; }
@@ -443,9 +451,14 @@ fn player(spec: &str, cfg: &Config) -> Player {
             m if m.starts_with("racez") && m[5..].parse::<f64>().is_ok() => c.race_z = m[5..].parse().unwrap(),
             m if m.starts_with('s') && m[1..].parse::<usize>().is_ok() => c.samples = m[1..].parse().unwrap(),
             m if m.starts_with('c') && m[1..].parse::<usize>().is_ok() => c.candidates = m[1..].parse().unwrap(),
+            // score-aware weights with the starting values (see Config::plan_opp)
+            "plan" => (c.plan_opp, c.plan_tail, c.plan_up) = (0.25, 0.15, 0.25),
+            m if m.starts_with("planopp") && m[7..].parse::<f64>().is_ok() => c.plan_opp = m[7..].parse().unwrap(),
+            m if m.starts_with("plantail") && m[8..].parse::<f64>().is_ok() => c.plan_tail = m[8..].parse().unwrap(),
+            m if m.starts_with("planup") && m[6..].parse::<f64>().is_ok() => c.plan_up = m[6..].parse().unwrap(),
             "norace" => c.race = false,
             "noreuse" => c.reuse_replies = false,
-            _ => die(&format!("unknown player modifier {m} (noend|nopeg|noinfer|noexch|win|weighted|norace|s<N>|c<N>|wopp<X>|wtail<X>|wnext<X>|winbag<N>|wintol<X>|tau<X>|tailfrac<X>|racez<X>)")),
+            _ => die(&format!("unknown player modifier {m} (noend|nopeg|noinfer|noexch|win|weighted|norace|s<N>|c<N>|wopp<X>|wtail<X>|wnext<X>|winbag<N>|wintol<X>|tau<X>|tailfrac<X>|racez<X>|plan|planopp<X>|plantail<X>|planup<X>)")),
         }
     }
     Player::Bot(c)

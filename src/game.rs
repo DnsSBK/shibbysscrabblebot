@@ -41,7 +41,7 @@ impl Player {
         }
         let d = Config::default();
         let win_extra = if c.mode == crate::strategy::Mode::WinProb { [(c.win_bag as f64, d.win_bag as f64, "winbag"), (c.win_tol, d.win_tol, "wintol")] } else { [(0.0, 0.0, ""), (0.0, 0.0, "")] };
-        for (v, dv, tag) in [(c.w_opp, d.w_opp, "wopp"), (c.w_tail, d.w_tail, "wtail"), (c.w_next, d.w_next, "wnext"), (c.infer_tau, d.infer_tau, "tau"), (c.tail_frac, d.tail_frac, "tailfrac"), (c.race_z, d.race_z, "racez")].into_iter().chain(win_extra) {
+        for (v, dv, tag) in [(c.w_opp, d.w_opp, "wopp"), (c.w_tail, d.w_tail, "wtail"), (c.w_next, d.w_next, "wnext"), (c.infer_tau, d.infer_tau, "tau"), (c.tail_frac, d.tail_frac, "tailfrac"), (c.race_z, d.race_z, "racez"), (c.plan_opp, d.plan_opp, "planopp"), (c.plan_tail, d.plan_tail, "plantail"), (c.plan_up, d.plan_up, "planup")].into_iter().chain(win_extra) {
             if v != dv {
                 n += &format!("+{tag}{v}");
             }

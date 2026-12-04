@@ -51,8 +51,9 @@ impl Default for WinModel {
 }
 
 impl WinModel {
+    /// How far the spread can still swing with `bag` tiles left, in points.
     #[inline]
-    fn scale(&self, bag: usize) -> f64 {
+    pub fn scale(&self, bag: usize) -> f64 {
         (self.s0 + self.s1 * (bag as f64).sqrt()).max(1e-3)
     }
 

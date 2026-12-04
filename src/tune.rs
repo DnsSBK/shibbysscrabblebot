@@ -42,6 +42,9 @@ pub const TUNABLE: &[(&str, f64, f64)] = &[
     ("race_z", 1.0, 6.0),
     ("win_tol", 0.0, 0.1),
     ("win_bag", 0.0, 86.0),
+    ("plan_opp", -1.0, 1.0),
+    ("plan_tail", -1.0, 1.0),
+    ("plan_up", 0.0, 2.0),
 ];
 
 pub fn get(cfg: &Config, name: &str) -> f64 {
@@ -54,6 +57,9 @@ pub fn get(cfg: &Config, name: &str) -> f64 {
         "race_z" => cfg.race_z,
         "win_tol" => cfg.win_tol,
         "win_bag" => cfg.win_bag as f64,
+        "plan_opp" => cfg.plan_opp,
+        "plan_tail" => cfg.plan_tail,
+        "plan_up" => cfg.plan_up,
         _ => panic!("unknown parameter {name}"),
     }
 }
@@ -68,6 +74,9 @@ pub fn set(cfg: &mut Config, name: &str, v: f64) {
         "race_z" => cfg.race_z = v,
         "win_tol" => cfg.win_tol = v,
         "win_bag" => cfg.win_bag = v.round().max(0.0) as usize,
+        "plan_opp" => cfg.plan_opp = v,
+        "plan_tail" => cfg.plan_tail = v,
+        "plan_up" => cfg.plan_up = v,
         _ => panic!("unknown parameter {name}"),
     }
 }

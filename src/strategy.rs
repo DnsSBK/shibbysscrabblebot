@@ -124,6 +124,16 @@ pub struct Config {
     /// Weight of the opponent's tail risk above their expectation.
     pub w_tail: f64,
     pub tail_frac: f64,
+    /// Score-aware weights ("game plan"), by `lead` in [-1, 1]: how far ahead I am
+    /// compared with how much the game can still swing (`lead`). Ahead, the opponent's
+    /// reply and big plays weigh more (defend); behind, less, and my own big-play
+    /// chances next turn earn a bonus (keep comebacks possible). 0 = off.
+    /// w_opp → w_opp + plan_opp · lead
+    pub plan_opp: f64,
+    /// w_tail → max(0, w_tail + plan_tail · lead)
+    pub plan_tail: f64,
+    /// + plan_up · max(0, −lead) · (my best next turns − my average next turn)
+    pub plan_up: f64,
     pub big_play: i32,
     pub exchanges: bool,
     /// Infer the opponent's kept tiles from their last play.
@@ -175,6 +185,9 @@ impl Default for Config {
             w_opp: 0.75,
             w_tail: 0.1,
             tail_frac: 0.1,
+            plan_opp: 0.0,
+            plan_tail: 0.0,
+            plan_up: 0.0,
             big_play: 50,
             exchanges: true,
             infer: true,
@@ -213,6 +226,8 @@ pub struct Evaluation {
     pub p_big: f64,
     /// My expected next turn, score + leave (ply 2).
     pub next_mean: f64,
+    /// Mean of my best `tail_frac` next turns (ply 2).
+    pub next_tail: f64,
     /// Going out with the bag empty: 2 × the opponent's rack.
     pub out_bonus: i32,
     /// Priority 1: score + (leave, or my expected next turn) + going-out bonus.
@@ -546,6 +561,8 @@ struct Ctx<'a> {
     leaves: &'a LeaveModel,
     win: &'a WinModel,
     spread: f64,
+    /// See `lead`.
+    lead: f64,
     an0: &'a Analysis,
     board: &'a Board,
     cfg: &'a Config,
@@ -621,6 +638,7 @@ fn decide_inner(g: &Gaddag, k: &Knowledge, board: &Board, my_rack: &Rack, cfg: &
             opp_tail: 0.0,
             p_big: 0.0,
             next_mean: 0.0,
+            next_tail: 0.0,
             out_bonus,
             my_points: static_equity,
             equity: static_equity,
@@ -730,7 +748,7 @@ fn decide_inner(g: &Gaddag, k: &Knowledge, board: &Board, my_rack: &Rack, cfg: &
             b
         })
         .collect();
-    let ctx = Ctx { g, leaves, win: k.win, spread, an0: &an0, board, cfg, bag, opp_racks, bag_orders };
+    let ctx = Ctx { g, leaves, win: k.win, spread, lead: lead(k.win, spread, bag), an0: &an0, board, cfg, bag, opp_racks, bag_orders };
     let (mut evaluations, rounds) = race(&ctx, cands);
     rank(&mut evaluations, cfg);
     let live = evaluations.iter().filter(|e| !e.pruned).count();
@@ -877,6 +895,22 @@ fn sample(ctx: &Ctx, c: &Cand, i: usize, base: Option<&LineBests>) -> (i32, f64,
     (opp_score, next, win)
 }
 
+/// How far ahead I am, in [-1, 1], compared with how much the spread can still
+/// swing: tanh(spread / (2 · scale)), with the win model's scale for the bag.
+/// E.g. 50 ahead with 80 in the bag is +0.45; with 20 in the bag, +0.65.
+pub fn lead(win: &WinModel, spread: f64, bag: usize) -> f64 {
+    (spread / (2.0 * win.scale(bag))).tanh()
+}
+
+/// The (opponent, tail, upside) weights after the game plan's adjustment for `lead`.
+pub fn plan_weights(cfg: &Config, lead: f64) -> (f64, f64, f64) {
+    (
+        (cfg.w_opp + cfg.plan_opp * lead).max(0.0),
+        (cfg.w_tail + cfg.plan_tail * lead).max(0.0),
+        cfg.plan_up * (-lead).max(0.0),
+    )
+}
+
 /// Per-sample objective used to compare candidates while racing.
 fn objective(ctx: &Ctx, c: &Cand, opp: i32, next: f64, win: f64) -> f64 {
     let cfg = ctx.cfg;
@@ -890,7 +924,7 @@ fn objective(ctx: &Ctx, c: &Cand, opp: i32, next: f64, win: f64) -> f64 {
             } else {
                 c.e.leave_value
             };
-            c.e.action.score() as f64 + mine - cfg.w_opp * opp as f64
+            c.e.action.score() as f64 + mine - plan_weights(cfg, ctx.lead).0 * opp as f64
         }
     }
 }
@@ -993,12 +1027,19 @@ fn race(ctx: &Ctx, cands: Vec<Evaluation>) -> (Vec<Evaluation>, usize) {
             }
             let mine = if cfg.plies >= 2 {
                 e.next_mean = c.next.iter().sum::<f64>() / nf;
+                let mut nexts = c.next.clone();
+                nexts.sort_unstable_by(|a, b| b.total_cmp(a));
+                e.next_tail = nexts.iter().take(tail_n).sum::<f64>() / tail_n as f64;
                 cfg.w_next * e.next_mean
             } else {
                 e.leave_value
             };
             e.my_points = e.action.score() as f64 + mine;
-            e.equity = e.my_points - cfg.w_opp * e.opp_mean - cfg.w_tail * (e.opp_tail - e.opp_mean);
+            let (w_opp, w_tail, up) = plan_weights(cfg, ctx.lead);
+            e.equity = e.my_points - w_opp * e.opp_mean - w_tail * (e.opp_tail - e.opp_mean);
+            if cfg.plies >= 2 {
+                e.equity += up * (e.next_tail - e.next_mean);
+            }
             e
         })
         .collect();
@@ -1057,6 +1098,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn plan_weights_follow_the_lead() {
+        let win = WinModel::default();
+        assert_eq!(lead(&win, 0.0, 50), 0.0);
+        assert!(lead(&win, 50.0, 20) > lead(&win, 50.0, 80)); // the same lead counts more late
+        assert!(lead(&win, -500.0, 0) > -1.0 - 1e-12);
+        let off = Config::default();
+        assert_eq!(plan_weights(&off, 0.8), (off.w_opp, off.w_tail, 0.0));
+        let cfg = Config { plan_opp: 0.25, plan_tail: 0.15, plan_up: 0.25, ..Config::default() };
+        let (o, t, u) = plan_weights(&cfg, 1.0);
+        assert!((o - 1.0).abs() < 1e-12 && (t - 0.25).abs() < 1e-12 && u == 0.0); // ahead: defend
+        let (o, t, u) = plan_weights(&cfg, -1.0);
+        assert!((o - 0.5).abs() < 1e-12 && t == 0.0 && (u - 0.25).abs() < 1e-12); // behind: chase
+    }
+
+    #[test]
     fn hypergeometric_odds() {
         let mut pool = Rack::default();
         pool.counts[16] = 1;
@@ -1096,6 +1152,7 @@ mod tests {
             opp_tail: 0.0,
             p_big: 0.0,
             next_mean: 0.0,
+            next_tail: 0.0,
             out_bonus: 0,
             my_points: equity,
             equity,
