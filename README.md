@@ -258,6 +258,7 @@ Every two games use the same tile sequence with the seats swapped. "±" is 1 sta
 | sim2 with score-aware weights (`plan`: 0.25 / 0.15 / 0.25) vs sim2 (SPRT 0,15 on wins; two runs stopped by time limit, seed 191, pooled) | 897 | 440-450-7 | −2.1 points/game (95% CI −6.4 to +2.2, paired; 176-198 pairs); LLR −2.26 towards H0; **not adopted** |
 | sim2 with only the chase-when-behind bonus (`planup0.25`) vs sim2 (SPRT 0,15 on wins; stopped by time limit, seed 201) | 448 | 225-220-3 | −3.9 points/game (95% CI −8.4 to +0.5, paired; 66-91 pairs); LLR −0.57; **not adopted** |
 | sim2 ranking by win probability all game (`winbag100`, as Macondo's BestBot does) vs sim2 (win% from bag ≤ 20; SPRT 0,15 on wins, seed 211) | 74 | 36-38-0 | −0.7 points/game (95% CI −6.5 to +5.1, paired; 4-1 pairs, the other 32 split); H0 accepted. With 2-ply look-ahead, win% and equity disagree on only about 1% of decisions before bag 20, so the games barely change; not adopted |
+| sim2 with to-the-end rollouts at bag 7–14 (`late14`) vs sim2 (full games, SPRT 0,15 on wins, seed 221) | 302 | 150-151-1 | +0.2 points/game (95% CI −2.2 to +2.6, paired); H0 accepted (not ~15 Elo stronger); a more sensitive test from late positions (`--from-bag 20`) is running |
 
 Leave valuation is worth about 33 points per game, and that result is solid. The trained values are as good as the heuristic but no better on ENABLE.
 
