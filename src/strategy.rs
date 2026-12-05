@@ -155,6 +155,12 @@ pub struct Config {
     pub peg_candidates: usize,
     /// Above this many distinct (rack, bag) splits, sample them instead.
     pub peg_max_splits: usize,
+    /// Bag cycling: deal the opponent's racks and my draws from rotations of one
+    /// shuffle of the unseen tiles, so each tile comes up evenly (see `fill`).
+    pub cycle: bool,
+    /// Play every simulated line to the end of the game once the bag has at most
+    /// this many tiles (and more than the pre-endgame handles); 0 = off.
+    pub late_bag: usize,
     /// Drop candidates that are statistically worse than the leader as samples come in.
     pub race: bool,
     /// How many standard errors behind the leader a candidate must be to be dropped.
@@ -199,6 +205,8 @@ impl Default for Config {
             peg_ms: 3000,
             peg_candidates: 10,
             peg_max_splits: 300,
+            cycle: false,
+            late_bag: 0,
             race: true,
             race_z: 3.0,
             sim_ms: 0,
@@ -376,24 +384,32 @@ fn opponent_racks(
     opp_last: Option<&OppLast>,
     cfg: &Config,
     rng: &mut Rng,
-) -> (Vec<Rack>, Option<f64>) {
+) -> (Vec<Rack>, Vec<Vec<usize>>, Option<f64>) {
     let samples = cfg.samples.max(1);
     if pool.len() <= RACK_SIZE {
-        return (vec![*pool], None);
+        return (vec![*pool], vec![Vec::new()], None);
     }
+    let uniform = |rng: &mut Rng| {
+        let (r, b) = fill(pool, &vec![Rack::default(); samples], cfg.cycle, rng);
+        (r, b, None)
+    };
     let Some(last) = opp_last.filter(|_| cfg.infer) else {
-        return (sample_racks(pool, samples, rng), None);
+        return uniform(rng);
     };
     let mv = match &last.action {
         OppAction::Play(mv) => mv,
-        OppAction::Exchange(_) if !cfg.infer_exchanges => return (sample_racks(pool, samples, rng), None),
-        OppAction::Exchange(n) => return exchange_racks(g, leaves, pool, &last.board_before, *n, cfg, rng),
+        OppAction::Exchange(_) if !cfg.infer_exchanges => return uniform(rng),
+        OppAction::Exchange(n) => {
+            let (racks, ess) = exchange_racks(g, leaves, pool, &last.board_before, *n, cfg, rng);
+            let bags = racks.iter().map(|r| shuffled(&pool.minus(r), rng)).collect();
+            return (racks, bags, ess);
+        }
     };
     let played = mv.used();
     let kept_n = RACK_SIZE.saturating_sub(played.len());
     if kept_n == 0 {
         // They played all 7: nothing was kept, nothing to infer.
-        return (sample_racks(pool, samples, rng), None);
+        return uniform(rng);
     }
 
     // Propose kept leaves uniformly from the pool and weight each by how
@@ -414,28 +430,85 @@ fn opponent_racks(
     let weights: Vec<f64> = proposals.iter().map(|k| wmap[k]).collect();
     let total: f64 = weights.iter().sum();
     if total <= 0.0 {
-        return (sample_racks(pool, samples, rng), None);
+        return uniform(rng);
     }
     let ess = total * total / weights.iter().map(|w| w * w).sum::<f64>();
 
-    // Systematic resampling of kept leaves, then a fresh uniform draw for the
-    // tiles they picked up after playing.
-    let rack_size = pool.len().min(RACK_SIZE);
+    // Systematic resampling of kept leaves, then the tiles they picked up
+    // after playing are dealt from the rest (`fill`).
     let step = total / samples as f64;
     let mut target = rng.unit() * step;
     let (mut acc, mut idx) = (0.0, 0);
-    let mut racks = Vec::with_capacity(samples);
+    let mut kept = Vec::with_capacity(samples);
     for _ in 0..samples {
         while acc + weights[idx] < target && idx + 1 < weights.len() {
             acc += weights[idx];
             idx += 1;
         }
-        let kept = proposals[idx];
-        let fresh = draw(&pool.minus(&kept), rack_size - kept.len(), 1, rng)[0];
-        racks.push(kept.plus(&fresh));
+        kept.push(proposals[idx]);
         target += step;
     }
-    (racks, Some(ess))
+    let (racks, bags) = fill(pool, &kept, cfg.cycle, rng);
+    (racks, bags, Some(ess))
+}
+
+/// The unseen tiles of `pool` in a random order.
+fn shuffled(pool: &Rack, rng: &mut Rng) -> Vec<usize> {
+    let mut b = pool.tiles();
+    rng.shuffle(&mut b);
+    b
+}
+
+/// Complete each sample's opponent rack from its known part `kept[i]` and give
+/// it a bag order (the rest of the pool, in the order I draw it).
+///
+/// Without cycling, the fresh tiles and the bag are independent random draws.
+/// With cycling (Macondo's "bag cycling", from MAGPIE), the pool is shuffled
+/// once per cycle of ⌈pool / 7⌉ samples and rotated a rack at a time, so over a
+/// cycle every unseen tile is dealt to the opponent once and my draws cover the
+/// pool evenly too. The rack and bag each still have the right distribution,
+/// but the luck balances out within a cycle, so averages settle sooner.
+fn fill(pool: &Rack, kept: &[Rack], cycle: bool, rng: &mut Rng) -> (Vec<Rack>, Vec<Vec<usize>>) {
+    let rack_size = pool.len().min(RACK_SIZE);
+    if !cycle {
+        return kept
+            .iter()
+            .map(|k| {
+                let rack = k.plus(&draw(&pool.minus(k), rack_size - k.len(), 1, rng)[0]);
+                let bag = shuffled(&pool.minus(&rack), rng);
+                (rack, bag)
+            })
+            .unzip();
+    }
+    let n = pool.len();
+    let len = n.div_ceil(RACK_SIZE);
+    let mut order = Vec::new();
+    kept.iter()
+        .enumerate()
+        .map(|(i, k)| {
+            if i % len == 0 {
+                order = shuffled(pool, rng);
+            }
+            let start = RACK_SIZE * (i % len);
+            let mut skip = *k; // the kept tiles are already on the rack
+            let need = rack_size - k.len();
+            let mut rack = *k;
+            let mut bag = Vec::with_capacity(n);
+            let mut fresh = 0;
+            for j in 0..n {
+                let t = order[(start + j) % n];
+                if skip.counts[t] > 0 {
+                    skip.counts[t] -= 1;
+                } else if fresh < need {
+                    rack.add(t);
+                    fresh += 1;
+                } else {
+                    bag.push(t);
+                }
+            }
+            (rack, bag)
+        })
+        .unzip()
 }
 
 /// Opponent racks after they exchanged `n` tiles. Their rack before was 7
@@ -570,6 +643,10 @@ struct Ctx<'a> {
     opp_racks: Vec<Rack>,
     /// Per opponent rack: the rest of the unseen tiles in a random order (the bag).
     bag_orders: Vec<Vec<usize>>,
+    /// My rack before the move.
+    my_rack: Rack,
+    /// Play each sample to the end of the game (`Config::late_bag`).
+    to_end: bool,
 }
 
 /// Win indicator for a known final spread.
@@ -739,16 +816,9 @@ fn decide_inner(g: &Gaddag, k: &Knowledge, board: &Board, my_rack: &Rack, cfg: &
 
     // ---- simulation
     let mut rng = Rng::new(cfg.seed);
-    let (opp_racks, inference_ess) = opponent_racks(g, leaves, &pool, opp_last, cfg, &mut rng);
-    let bag_orders = opp_racks
-        .iter()
-        .map(|r| {
-            let mut b = pool.minus(r).tiles();
-            rng.shuffle(&mut b);
-            b
-        })
-        .collect();
-    let ctx = Ctx { g, leaves, win: k.win, spread, lead: lead(k.win, spread, bag), an0: &an0, board, cfg, bag, opp_racks, bag_orders };
+    let (opp_racks, bag_orders, inference_ess) = opponent_racks(g, leaves, &pool, opp_last, cfg, &mut rng);
+    let to_end = bag > 0 && bag <= cfg.late_bag;
+    let ctx = Ctx { g, leaves, win: k.win, spread, lead: lead(k.win, spread, bag), an0: &an0, board, cfg, bag, opp_racks, bag_orders, my_rack: *my_rack, to_end };
     let (mut evaluations, rounds) = race(&ctx, cands);
     rank(&mut evaluations, cfg);
     let live = evaluations.iter().filter(|e| !e.pruned).count();
@@ -762,8 +832,8 @@ fn decide_inner(g: &Gaddag, k: &Knowledge, board: &Board, my_rack: &Rack, cfg: &
         exact_opponent_rack: bag == 0,
         inference_ess,
         phase: format!(
-            "{}-ply simulation, {rounds} samples max, {live} options left after racing{}",
-            cfg.plies,
+            "{} simulation, {rounds} samples max, {live} options left after racing{}",
+            if to_end { "to-the-end".to_string() } else { format!("{}-ply", cfg.plies) },
             if cfg.mode == Mode::WinProb { "; ranked by win% (equity breaks ties)" } else { "" }
         ),
     }
@@ -831,9 +901,18 @@ fn sample(ctx: &Ctx, c: &Cand, i: usize, base: Option<&LineBests>) -> (i32, f64,
         // I go out: the game ends with no reply.
         return (0, 0.0, decided(ctx.spread + score + e.out_bonus as f64));
     };
+    let opp = &ctx.opp_racks[i];
+    if ctx.to_end {
+        // Both sides play their best score + leave move until the game ends;
+        // the result is the final spread change. The rollout pops the
+        // opponent's rack first, then the bag in order.
+        let mut order: Vec<usize> = ctx.bag_orders[i].iter().rev().copied().collect();
+        order.extend(opp.tiles());
+        let v = crate::audit::rollout(g, leaves, ctx.board, ctx.an0, &ctx.my_rack, &e.action, &order, 0, cfg.seed ^ (i as u64 + 1));
+        return (0, v - score, decided(ctx.spread + v));
+    }
     let bag1 = c.bag1;
     let my_stuck = e.leave.value(); // points I lose if the opponent goes out
-    let opp = &ctx.opp_racks[i];
 
     // ply 1: opponent's best play by score + leave
     let opp_len = opp.len();
@@ -1125,6 +1204,32 @@ mod tests {
         let exact = 1.0 - (98.0 * 97.0 * 96.0 * 95.0 * 94.0 * 93.0 * 92.0) / (100.0 * 99.0 * 98.0 * 97.0 * 96.0 * 95.0 * 94.0);
         assert!((blank.p_any - exact).abs() < 1e-12);
         assert!((blank.expected - 0.14).abs() < 1e-12);
+    }
+
+    #[test]
+    fn bag_cycling_deals_every_tile_once_per_cycle() {
+        let pool = Rack::parse("AAEEIOUBCDRSTNLLMP?").unwrap(); // 19 tiles: cycles of 3
+        let mut rng = Rng::new(3);
+        let (racks, bags) = fill(&pool, &vec![Rack::default(); 6], true, &mut rng);
+        for (r, b) in racks.iter().zip(&bags) {
+            assert_eq!(r.len(), 7);
+            assert_eq!(r.plus(&Rack::from_tiles(b)), pool);
+        }
+        for cyc in racks.chunks(3) {
+            // 21 rack slots over 19 tiles: each tile at least once, two twice
+            let mut seen = Rack::default();
+            cyc.iter().for_each(|r| seen = seen.plus(r));
+            assert!((0..27).all(|i| seen.counts[i] >= pool.counts[i]));
+            assert_eq!(seen.len(), 21);
+        }
+        // known kept tiles stay on the rack
+        let kept = Rack::parse("EE").unwrap();
+        let (racks, bags) = fill(&pool, &vec![kept; 5], true, &mut rng);
+        for (r, b) in racks.iter().zip(&bags) {
+            assert_eq!(r.len(), 7);
+            assert!(r.counts[4] >= 2);
+            assert_eq!(r.plus(&Rack::from_tiles(b)), pool);
+        }
     }
 
     #[test]

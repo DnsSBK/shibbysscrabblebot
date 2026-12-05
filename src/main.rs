@@ -75,6 +75,8 @@ strategy:
                           w_tail + 0.15·lead) and reward my own big-play chances when behind
                           (0.25·behind·(best 10% of my next turns − my average)); lead in [-1, 1]
                           compares --spread with how much the game can still swing
+  --cycle                 bag cycling: deal sampled racks and draws from rotations of one shuffle
+  --late-bag N            play every simulated line to the end once the bag has <= N tiles (default 0, off)
   --no-exchanges          never consider exchanging
   --no-infer              ignore the opponent's last play when sampling their rack
   --tau X                 inference softness in points (default 10)
@@ -191,6 +193,8 @@ fn main() {
     if let Some(v) = args.value("--tau") { cfg.infer_tau = v; }
     if let Some(v) = args.value("--threads") { cfg.threads = v; }
     if let Some(v) = args.value("--seed") { cfg.seed = v; }
+    if args.flag("--cycle") { cfg.cycle = true; }
+    if let Some(v) = args.value("--late-bag") { cfg.late_bag = v; }
     if args.flag("--plan") { (cfg.plan_opp, cfg.plan_tail, cfg.plan_up) = (0.25, 0.15, 0.25); }
     if args.flag("--no-exchanges") { cfg.exchanges = false; }
     if args.flag("--no-infer") { cfg.infer = false; }
@@ -456,9 +460,11 @@ fn player(spec: &str, cfg: &Config) -> Player {
             m if m.starts_with("planopp") && m[7..].parse::<f64>().is_ok() => c.plan_opp = m[7..].parse().unwrap(),
             m if m.starts_with("plantail") && m[8..].parse::<f64>().is_ok() => c.plan_tail = m[8..].parse().unwrap(),
             m if m.starts_with("planup") && m[6..].parse::<f64>().is_ok() => c.plan_up = m[6..].parse().unwrap(),
+            "cycle" => c.cycle = true,
+            m if m.starts_with("late") && m[4..].parse::<usize>().is_ok() => c.late_bag = m[4..].parse().unwrap(),
             "norace" => c.race = false,
             "noreuse" => c.reuse_replies = false,
-            _ => die(&format!("unknown player modifier {m} (noend|nopeg|noinfer|noexch|win|weighted|norace|s<N>|c<N>|wopp<X>|wtail<X>|wnext<X>|winbag<N>|wintol<X>|tau<X>|tailfrac<X>|racez<X>|plan|planopp<X>|plantail<X>|planup<X>)")),
+            _ => die(&format!("unknown player modifier {m} (noend|nopeg|noinfer|noexch|win|weighted|norace|s<N>|c<N>|wopp<X>|wtail<X>|wnext<X>|winbag<N>|wintol<X>|tau<X>|tailfrac<X>|racez<X>|plan|planopp<X>|plantail<X>|planup<X>|cycle|late<N>)")),
         }
     }
     Player::Bot(c)

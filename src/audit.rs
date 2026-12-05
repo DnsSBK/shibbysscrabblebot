@@ -47,7 +47,7 @@ pub struct RefConfig {
 /// the unseen tiles (the opponent's rack is the last 7 of `order`). Returns my
 /// points minus theirs, plus my last leave minus theirs.
 #[allow(clippy::too_many_arguments)]
-fn rollout(g: &Gaddag, leaves: &LeaveModel, board: &Board, an0: &Analysis, my_rack: &Rack, action: &Action, order: &[usize], plies: usize, seed: u64) -> f64 {
+pub fn rollout(g: &Gaddag, leaves: &LeaveModel, board: &Board, an0: &Analysis, my_rack: &Rack, action: &Action, order: &[usize], plies: usize, seed: u64) -> f64 {
     let mut bag: Vec<usize> = order.to_vec();
     let mut racks = [*my_rack, Rack::default()];
     for _ in 0..RACK_SIZE {
