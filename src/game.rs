@@ -112,25 +112,65 @@ fn refill(rack: &mut Rack, bag: &mut Vec<usize>) {
     }
 }
 
+/// The full state of a game between turns, to continue it from there.
+#[derive(Clone)]
+pub struct Snapshot {
+    pub board: Board,
+    pub racks: [Rack; 2],
+    pub scores: [i32; 2],
+    /// Drawn from the end.
+    pub bag: Vec<usize>,
+    pub last_play: [Option<OppLast>; 2],
+    pub scoreless: usize,
+    /// Player `turn % 2` is to move.
+    pub turn: usize,
+    /// Reshuffles the bag after exchanges.
+    pub rng: Rng,
+}
+
+impl Snapshot {
+    /// A new game with the tile sequence of `seed`.
+    pub fn new_game(seed: u64) -> Snapshot {
+        let mut rng = Rng::new(seed);
+        let mut bag: Vec<usize> = (0..27).flat_map(|i| std::iter::repeat_n(i, TILE_COUNTS[i] as usize)).collect();
+        rng.shuffle(&mut bag);
+        let mut racks = [Rack::default(); 2];
+        refill(&mut racks[0], &mut bag);
+        refill(&mut racks[1], &mut bag);
+        Snapshot { board: Board::new(), racks, scores: [0; 2], bag, last_play: [None, None], scoreless: 0, turn: 0, rng }
+    }
+}
+
 /// `leaves[i]` is the leave model player `i` uses.
 /// `win[i]` is the win model player `i` uses.
 pub fn play_game(g: &Gaddag, leaves: [&LeaveModel; 2], win: [&WinModel; 2], players: [&Player; 2], seed: u64, verbose: bool) -> GameResult {
-    let mut rng = Rng::new(seed);
-    let mut bag: Vec<usize> = (0..27).flat_map(|i| std::iter::repeat_n(i, TILE_COUNTS[i] as usize)).collect();
-    rng.shuffle(&mut bag);
-    let mut board = Board::new();
-    let mut racks = [Rack::default(); 2];
-    let mut scores = [0i32; 2];
-    refill(&mut racks[0], &mut bag);
-    refill(&mut racks[1], &mut bag);
-    let mut last_play: [Option<OppLast>; 2] = [None, None];
+    play_from(g, leaves, win, players, Snapshot::new_game(seed), seed, verbose, None).0
+}
+
+/// Play on from `start`. With `stop_bag`, stop before the first turn with at most
+/// that many tiles in the bag and return the state there (None if the game
+/// ended first). Scores include the points scored before `start`.
+#[allow(clippy::too_many_arguments)]
+pub fn play_from(
+    g: &Gaddag,
+    leaves: [&LeaveModel; 2],
+    win: [&WinModel; 2],
+    players: [&Player; 2],
+    start: Snapshot,
+    seed: u64,
+    verbose: bool,
+    stop_bag: Option<usize>,
+) -> (GameResult, Option<Snapshot>) {
+    let Snapshot { mut board, mut racks, mut scores, mut bag, mut last_play, mut scoreless, mut turn, mut rng } = start;
     let mut history = Vec::new();
     let mut decisions = Vec::new();
     let mut positions = Vec::new();
-    let mut scoreless = 0;
-    let mut turn = 0usize;
 
     loop {
+        if stop_bag.is_some_and(|b| bag.len() <= b) {
+            let snap = Snapshot { board, racks, scores, bag, last_play, scoreless, turn, rng };
+            return (GameResult { scores, positions, history, decisions }, Some(snap));
+        }
         let p = turn % 2;
         let before = racks[p];
         let seed_t = seed.wrapping_mul(31).wrapping_add(turn as u64);
@@ -200,5 +240,5 @@ pub fn play_game(g: &Gaddag, leaves: [&LeaveModel; 2], win: [&WinModel; 2], play
         println!("{board}");
         println!("Final: P1 {} - P2 {}", scores[0], scores[1]);
     }
-    GameResult { scores, positions, history, decisions }
+    (GameResult { scores, positions, history, decisions }, None)
 }

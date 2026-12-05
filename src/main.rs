@@ -126,6 +126,10 @@ self-play / training:
   --leaves-b FILE         leave model for bot b (bot a uses --leaves)
   --winprob-b FILE        win model for bot b (bot a uses --winprob)
   --start N               selfplay: begin at game N of --games (resume an interrupted run)
+  --from-bag N            selfplay: start each pair of games from a position with <= N tiles in the
+                          bag, reached by --gen bots (default static); both games of a pair continue
+                          the same position with seats swapped. For changes that only act late.
+  --max-spread S          with --from-bag: skip positions with a bigger score gap (default 80)
   --verbose               print every move
   --params SPEC           tune: name[:start]:c,... where c is the perturbation size; names:
                           w_opp w_tail w_next tau tail_frac race_z win_tol win_bag
@@ -262,6 +266,9 @@ fn main() {
     let top: usize = args.value("--top").unwrap_or(15);
     let games: Option<usize> = args.value("--games");
     let start: usize = args.value("--start").unwrap_or(1);
+    let from_bag: Option<usize> = args.value("--from-bag");
+    let max_spread: i32 = args.value("--max-spread").unwrap_or(80);
+    let gen_type: String = args.value("--gen").unwrap_or_else(|| "static".into());
     let a_type: String = args.value("--a").unwrap_or_else(|| "sim2".into());
     let b_arg: Option<String> = args.value("--b");
     let args_had_b = b_arg.is_some();
@@ -353,7 +360,8 @@ fn main() {
                 }
             });
             let games = games.unwrap_or(if sprt.is_some() { 2000 } else { 10 });
-            selfplay(&g, [&leaves, &leaves_b], [&win, &win_b], [&a, &b], start.max(1) - 1, games, cfg.seed, verbose, parallel, sprt);
+            let from = from_bag.map(|bag| FromPos { bag, max_spread, gen: player(&gen_type, &inner) });
+            selfplay(&g, [&leaves, &leaves_b], [&win, &win_b], [&a, &b], start.max(1) - 1, games, cfg.seed, verbose, parallel, sprt, from.as_ref());
         }
         "audit" | "screen" => {
             let a = player(&a_type, &cfg);
@@ -665,6 +673,28 @@ impl Sprt {
     }
 }
 
+/// Where `--from-bag` games start.
+struct FromPos {
+    bag: usize,
+    max_spread: i32,
+    gen: Player,
+}
+
+/// The starting position of pair `pair` for `--from-bag`: games of `from.gen`
+/// against itself (the A side's leave and win models), stopped at the first
+/// turn with at most `from.bag` tiles in the bag; games that end sooner or
+/// stop with a gap over `from.max_spread` are skipped for the next seed.
+fn start_position(g: &Gaddag, leaves: &LeaveModel, win: &WinModel, from: &FromPos, seed: u64, pair: usize) -> game::Snapshot {
+    for attempt in 0u64.. {
+        let s = seed.wrapping_add(1000 + pair as u64) ^ attempt.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let (_, snap) = game::play_from(g, [leaves, leaves], [win, win], [&from.gen, &from.gen], game::Snapshot::new_game(s), s, false, Some(from.bag));
+        if let Some(snap) = snap.filter(|sn| (sn.scores[0] - sn.scores[1]).abs() <= from.max_spread && !sn.bag.is_empty()) {
+            return snap;
+        }
+    }
+    unreachable!()
+}
+
 /// Plays games `first..games` (0-based) on `parallel` threads. Game `i` uses the
 /// tile sequence of pair `i / 2`, with seats swapped between the two games of a
 /// pair, so an interrupted run resumes with `--start` and luck largely cancels.
@@ -680,6 +710,7 @@ fn selfplay(
     verbose: bool,
     parallel: usize,
     sprt: Option<Sprt>,
+    from: Option<&FromPos>,
 ) {
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -724,7 +755,14 @@ fn selfplay(
                     println!("\n=== Game {} ({} is P{}) ===", i + 1, bots[0].name(), if a_first { 1 } else { 2 });
                 }
                 let wins = if a_first { [win[0], win[1]] } else { [win[1], win[0]] };
-                let r = play_game(g, models, wins, players, seed.wrapping_add(1000 + (i / 2) as u64), verbose);
+                let pair_seed = seed.wrapping_add(1000 + (i / 2) as u64);
+                let r = match from {
+                    None => play_game(g, models, wins, players, pair_seed, verbose),
+                    Some(f) => {
+                        let snap = start_position(g, leaves[0], win[0], f, seed, i / 2);
+                        game::play_from(g, models, wins, players, snap, pair_seed, verbose, None).0
+                    }
+                };
                 let (a, b) = if a_first { (r.scores[0], r.scores[1]) } else { (r.scores[1], r.scores[0]) };
                 let a_seat = if a_first { 0 } else { 1 };
                 let logs = r.decisions.into_iter().filter(|(p, _)| *p == a_seat).map(|(_, l)| l).collect();
